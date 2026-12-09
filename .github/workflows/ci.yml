@@ -105,7 +105,8 @@ jobs:
         run: |
           python3 -m py_compile tools/pcap_gen.py tools/gemini_advisor.py
           python3 tools/pcap_gen.py --out tests/fixtures/sample_pqc.pcap
-          tshark -r tests/fixtures/sample_pqc.pcap -Y "tls.handshake.type == 1" > tshark.log 2>&1 || {
+          capinfos tests/fixtures/sample_pqc.pcap
+          tshark -r - -Y "tls.handshake.type == 1" < tests/fixtures/sample_pqc.pcap > tshark.log 2>&1 || {
             rc=$?
             cat tshark.log
             tver=$(tshark --version 2>&1 | head -n 1 || true)
