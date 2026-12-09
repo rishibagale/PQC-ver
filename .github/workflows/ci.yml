@@ -105,18 +105,14 @@ jobs:
         run: |
           python3 -m py_compile tools/pcap_gen.py tools/gemini_advisor.py
           python3 tools/pcap_gen.py --out tests/fixtures/sample_pqc.pcap
-          {
-            ls -la tests/fixtures/sample_pqc.pcap
-            capinfos tests/fixtures/sample_pqc.pcap || true
-            tshark --version || true
-            tshark -r tests/fixtures/sample_pqc.pcap -Y "tls.handshake.type == 1"
-          } > tshark.log 2>&1 || {
+          tshark -r tests/fixtures/sample_pqc.pcap -Y "tls.handshake.type == 1" > tshark.log 2>&1 || {
             rc=$?
             cat tshark.log
-            echo "::error::tshark verification failed with exit code ${rc}"
-            while IFS= read -r line; do
+            tver=$(tshark --version 2>&1 | head -n 1 || true)
+            echo "::error::rc=${rc} ver=${tver}"
+            tail -n 9 tshark.log | while IFS= read -r line; do
               [ -n "$line" ] && echo "::error::${line}"
-            done < tshark.log
+            done
             exit "$rc"
           }
           cat tshark.log
