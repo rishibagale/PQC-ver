@@ -168,9 +168,12 @@ jobs:
           for tier in HYBRID_PQC_READY DRAFT_PQC_DEPRECATED DOWNGRADE_DETECTED; do
             if ! grep -q "\"posture_tier\":\"${tier}\"" verdicts.jsonl; then
               echo "::error::Missing expected verdict tier: ${tier}"
-              while IFS= read -r line; do
-                [ -n "$line" ] && echo "::error::verdict: ${line}"
-              done < verdicts.jsonl
+              tail -n 4 edge.log | while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error::edge: ${line}"
+              done
+              tail -n 4 worker.log | while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error::worker: ${line}"
+              done
               cat worker.log
               exit 1
             fi

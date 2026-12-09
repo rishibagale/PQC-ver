@@ -293,12 +293,14 @@ bool AsyncBatcher::send_raw_json(const std::string& batch_id, const std::string&
                 if (on_response_) {
                     on_response_(parsed);
                 }
-            } catch (const std::exception&) {
-                // Keep batch delivery marked successful even if response parse fails
+            } catch (const std::exception& e) {
+                std::cerr << "[pqc_edge] BatchResponse parse error: " << e.what() << "\n";
             }
         }
         return true;
     }
+    std::cerr << "[pqc_edge] Batch POST failed: status=" << resp.status_code
+              << " err=" << resp.error << "\n";
     return false;
 }
 

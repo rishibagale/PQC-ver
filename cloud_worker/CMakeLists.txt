@@ -49,7 +49,10 @@ target_include_directories(pqc_worker_lib
         ${cpp_httplib_SOURCE_DIR}
 )
 
-target_compile_definitions(pqc_worker_lib PRIVATE CPPHTTPLIB_THREAD_POOL_COUNT=8)
+target_compile_definitions(pqc_worker_lib PRIVATE
+    CPPHTTPLIB_THREAD_POOL_COUNT=8
+    CPPHTTPLIB_ZLIB_SUPPORT
+)
 
 target_link_libraries(pqc_worker_lib
     PUBLIC

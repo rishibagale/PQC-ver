@@ -110,7 +110,11 @@ bool WorkerServer::start_blocking() {
 
         std::string json_body = req.body;
         const std::string enc = req.get_header_value("Content-Encoding");
-        if (enc == "gzip") {
+        const bool looks_gzip =
+            req.body.size() >= 2 &&
+            static_cast<uint8_t>(req.body[0]) == 0x1Fu &&
+            static_cast<uint8_t>(req.body[1]) == 0x8Bu;
+        if (enc == "gzip" && looks_gzip) {
             auto raw_opt = gzip_decompress(
                 std::span<const uint8_t>(
                     reinterpret_cast<const uint8_t*>(req.body.data()), req.body.size()),
