@@ -1,0 +1,17 @@
+.git/
+.gitignore
+build/
+out/
+cmake-build-*/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pcap
+*.pcapng
+*.db
+*.db-wal
+*.db-shm
+.env*
+*.key
+*.pem
+.firecrawl/

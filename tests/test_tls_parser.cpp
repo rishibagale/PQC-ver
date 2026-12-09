@@ -1,0 +1,312 @@
+#include "edge/pcap_reader.hpp"
+#include "edge/tcp_reassembler.hpp"
+#include "edge/tls_parser.hpp"
+#include "pqc/constants.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <optional>
+#include <vector>
+
+namespace {
+
+void push_u16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void push_u24(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void push_u32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+std::vector<uint8_t> build_ext(uint16_t type, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> out;
+    push_u16(out, type);
+    push_u16(out, static_cast<uint16_t>(payload.size()));
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::vector<uint8_t> build_tls_record(uint8_t content_type, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> rec;
+    rec.push_back(content_type);
+    push_u16(rec, 0x0303);
+    push_u16(rec, static_cast<uint16_t>(payload.size()));
+    rec.insert(rec.end(), payload.begin(), payload.end());
+    return rec;
+}
+
+std::vector<uint8_t> build_client_hello_record(const std::string& sni, uint16_t kx_group, size_t kx_len) {
+    std::vector<uint8_t> exts;
+
+    // SNI extension
+    {
+        std::vector<uint8_t> sni_list;
+        sni_list.push_back(0x00);
+        push_u16(sni_list, static_cast<uint16_t>(sni.size()));
+        sni_list.insert(sni_list.end(), sni.begin(), sni.end());
+        std::vector<uint8_t> sni_ext;
+        push_u16(sni_ext, static_cast<uint16_t>(sni_list.size()));
+        sni_ext.insert(sni_ext.end(), sni_list.begin(), sni_list.end());
+        auto e = build_ext(pqc::kExtServerName, sni_ext);
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+    // supported_versions = 0x0304
+    {
+        std::vector<uint8_t> sv{2, 0x03, 0x04};
+        auto e = build_ext(pqc::kExtSupportedVersions, sv);
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+    // supported_groups
+    {
+        std::vector<uint8_t> sg;
+        push_u16(sg, 4);
+        push_u16(sg, kx_group);
+        push_u16(sg, 0x001D);
+        auto e = build_ext(pqc::kExtSupportedGroups, sg);
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+    // signature_algorithms (mldsa87 + ecdsa_secp256r1_sha256)
+    {
+        std::vector<uint8_t> sa;
+        push_u16(sa, 4);
+        push_u16(sa, 0x0906);
+        push_u16(sa, 0x0403);
+        auto e = build_ext(pqc::kExtSignatureAlgorithms, sa);
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+    // key_share
+    {
+        std::vector<uint8_t> entry;
+        push_u16(entry, kx_group);
+        push_u16(entry, static_cast<uint16_t>(kx_len));
+        entry.insert(entry.end(), kx_len, 0x11);
+        std::vector<uint8_t> ks;
+        push_u16(ks, static_cast<uint16_t>(entry.size()));
+        ks.insert(ks.end(), entry.begin(), entry.end());
+        auto e = build_ext(pqc::kExtKeyShare, ks);
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+
+    std::vector<uint8_t> body;
+    push_u16(body, 0x0303);
+    body.insert(body.end(), 32, 0xAA);  // random
+    body.push_back(0);  // sid_len
+    push_u16(body, 2);
+    push_u16(body, pqc::kCipherAes256GcmSha384);
+    body.push_back(1);
+    body.push_back(0);
+    push_u16(body, static_cast<uint16_t>(exts.size()));
+    body.insert(body.end(), exts.begin(), exts.end());
+
+    std::vector<uint8_t> hs;
+    hs.push_back(pqc::kTlsHandshakeClientHello);
+    push_u24(hs, static_cast<uint32_t>(body.size()));
+    hs.insert(hs.end(), body.begin(), body.end());
+    return build_tls_record(pqc::kTlsContentHandshake, hs);
+}
+
+std::vector<uint8_t> build_server_hello_record(uint16_t version,
+                                               uint16_t cipher,
+                                               std::optional<uint16_t> selected_group,
+                                               size_t kx_len,
+                                               bool is_hrr = false,
+                                               bool downgrade_tls12 = false) {
+    std::vector<uint8_t> exts;
+    if (version == pqc::kTlsVersion13) {
+        auto e = build_ext(pqc::kExtSupportedVersions, {0x03, 0x04});
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+    if (selected_group.has_value()) {
+        std::vector<uint8_t> ks;
+        if (is_hrr) {
+            push_u16(ks, *selected_group);
+        } else {
+            push_u16(ks, *selected_group);
+            push_u16(ks, static_cast<uint16_t>(kx_len));
+            ks.insert(ks.end(), kx_len, 0x22);
+        }
+        auto e = build_ext(pqc::kExtKeyShare, ks);
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
+
+    std::vector<uint8_t> body;
+    push_u16(body, 0x0303);
+    if (is_hrr) {
+        body.insert(body.end(), pqc::kHelloRetryRequestRandom.begin(), pqc::kHelloRetryRequestRandom.end());
+    } else {
+        std::vector<uint8_t> rnd(32, 0xBB);
+        if (downgrade_tls12) {
+            std::copy(pqc::kDowngradeTls12Sentinel.begin(),
+                      pqc::kDowngradeTls12Sentinel.end(),
+                      rnd.begin() + 24);
+        }
+        body.insert(body.end(), rnd.begin(), rnd.end());
+    }
+    body.push_back(0);  // sid_len
+    push_u16(body, cipher);
+    body.push_back(0);  // comp
+    if (!exts.empty()) {
+        push_u16(body, static_cast<uint16_t>(exts.size()));
+        body.insert(body.end(), exts.begin(), exts.end());
+    }
+
+    std::vector<uint8_t> hs;
+    hs.push_back(pqc::kTlsHandshakeServerHello);
+    push_u24(hs, static_cast<uint32_t>(body.size()));
+    hs.insert(hs.end(), body.begin(), body.end());
+    return build_tls_record(pqc::kTlsContentHandshake, hs);
+}
+
+std::vector<uint8_t> make_eth_ipv4_tcp(uint32_t src_ip, uint16_t src_port,
+                                       uint32_t dst_ip, uint16_t dst_port,
+                                       uint32_t seq, uint8_t flags,
+                                       const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> pkt;
+    // Ethernet header (14B)
+    pkt.insert(pkt.end(), 12, 0x00);
+    push_u16(pkt, 0x0800);
+    // IPv4 header (20B)
+    pkt.push_back(0x45);
+    pkt.push_back(0x00);
+    push_u16(pkt, static_cast<uint16_t>(20 + 20 + payload.size()));
+    push_u16(pkt, 1);
+    push_u16(pkt, 0x4000);
+    pkt.push_back(64);
+    pkt.push_back(6);  // TCP
+    push_u16(pkt, 0);
+    push_u32(pkt, src_ip);
+    push_u32(pkt, dst_ip);
+    // TCP header (20B)
+    push_u16(pkt, src_port);
+    push_u16(pkt, dst_port);
+    push_u32(pkt, seq);
+    push_u32(pkt, 0);
+    pkt.push_back(0x50);
+    pkt.push_back(flags);
+    push_u16(pkt, 65535);
+    push_u16(pkt, 0);
+    push_u16(pkt, 0);
+    pkt.insert(pkt.end(), payload.begin(), payload.end());
+    return pkt;
+}
+
+}  // namespace
+
+TEST(TlsParserTest, ReassemblesFragmentedOutOfOrderX25519Mlkem768ClientHello) {
+    auto ch = build_client_hello_record("pqc.example.com", 0x11EC, 1216);
+    ASSERT_GT(ch.size(), 1250u);
+
+    auto sh = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes256GcmSha384, 0x11EC, 1120);
+
+    std::vector<pqc::HandshakeArtifact> artifacts;
+    pqc::edge::TcpReassembler reasm([&](pqc::HandshakeArtifact&& art) {
+        artifacts.push_back(std::move(art));
+    });
+
+    const uint32_t cli_ip = 0x0A000002;
+    const uint32_t srv_ip = 0x5DB8D822;
+
+    // Split ClientHello into 3 segments and deliver segment 2 before segment 1
+    const size_t s1 = 500;
+    const size_t s2 = 1000;
+    auto seg0 = make_eth_ipv4_tcp(cli_ip, 51234, srv_ip, 443, 1000, 0x18,
+                                  {ch.begin(), ch.begin() + static_cast<ptrdiff_t>(s1)});
+    auto seg1 = make_eth_ipv4_tcp(cli_ip, 51234, srv_ip, 443, 1000 + static_cast<uint32_t>(s1), 0x18,
+                                  {ch.begin() + static_cast<ptrdiff_t>(s1), ch.begin() + static_cast<ptrdiff_t>(s2)});
+    auto seg2 = make_eth_ipv4_tcp(cli_ip, 51234, srv_ip, 443, 1000 + static_cast<uint32_t>(s2), 0x18,
+                                  {ch.begin() + static_cast<ptrdiff_t>(s2), ch.end()});
+    auto sh_pkt = make_eth_ipv4_tcp(srv_ip, 443, cli_ip, 51234, 5000, 0x18, sh);
+
+    reasm.ingest_packet({1000000, 1, seg0});
+    reasm.ingest_packet({1000100, 1, seg2});  // out of order
+    EXPECT_TRUE(artifacts.empty());
+    reasm.ingest_packet({1000200, 1, seg1});  // fills gap
+    reasm.ingest_packet({1000300, 1, sh_pkt});
+
+    ASSERT_EQ(artifacts.size(), 1u);
+    const auto& art = artifacts[0];
+    EXPECT_EQ(art.client_hello.sni, "pqc.example.com");
+    ASSERT_EQ(art.client_hello.key_shares.size(), 1u);
+    EXPECT_EQ(art.client_hello.key_shares[0].group_id, 0x11EC);
+    EXPECT_EQ(art.client_hello.key_shares[0].byte_length, 1216u);
+    ASSERT_TRUE(art.server_hello.has_value());
+    ASSERT_TRUE(art.server_hello->selected_group.has_value());
+    EXPECT_EQ(*art.server_hello->selected_group, 0x11ECu);
+    EXPECT_EQ(art.server_hello->key_share->byte_length, 1120u);
+    EXPECT_EQ(art.certificate.source, "ENCRYPTED_TLS13");
+}
+
+TEST(TlsParserTest, DetectsHelloRetryRequestPqcDropAndDowngradeSentinel) {
+    auto ch = build_client_hello_record("hrr.example.com", 0x11EC, 1216);
+    auto hrr = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes128GcmSha256, 0x001D, 0, true, false);
+    auto sh_tls12 = build_server_hello_record(pqc::kTlsVersion12, 0xC02F, std::nullopt, 0, false, true);
+
+    std::vector<pqc::HandshakeArtifact> artifacts;
+    pqc::edge::TcpReassembler reasm([&](pqc::HandshakeArtifact&& art) {
+        artifacts.push_back(std::move(art));
+    });
+
+    const uint32_t cli_ip = 0x0A000005;
+    const uint32_t srv_ip = 0x01010101;
+    reasm.ingest_packet({2000000, 1, make_eth_ipv4_tcp(cli_ip, 50000, srv_ip, 443, 1, 0x18, ch)});
+    reasm.ingest_packet({2000100, 1, make_eth_ipv4_tcp(srv_ip, 443, cli_ip, 50000, 1, 0x18, hrr)});
+    reasm.ingest_packet({2000200, 1, make_eth_ipv4_tcp(srv_ip, 443, cli_ip, 50000,
+                                                       1 + static_cast<uint32_t>(hrr.size()), 0x19, sh_tls12)});
+
+    ASSERT_EQ(artifacts.size(), 1u);
+    EXPECT_TRUE(artifacts[0].had_hello_retry_request);
+    EXPECT_TRUE(artifacts[0].hrr_dropped_pqc);
+    ASSERT_TRUE(artifacts[0].server_hello.has_value());
+    EXPECT_EQ(artifacts[0].server_hello->downgrade_sentinel, "TLS12");
+}
+
+TEST(TlsParserTest, ReadsOfflinePcapFile) {
+    auto ch = build_client_hello_record("pcap.example.org", 0x0202, 1568);
+    auto pkt = make_eth_ipv4_tcp(0x0A000001, 44444, 0x08080808, 443, 100, 0x18, ch);
+
+    const std::string tmp_pcap = "test_offline_pqc.pcap";
+    {
+        std::ofstream ofs(tmp_pcap, std::ios::binary);
+        // Little-endian microsecond PCAP global header (24B)
+        const uint32_t magic = 0xa1b2c3d4u;
+        const uint16_t maj = 2, min = 4;
+        const int32_t tz = 0;
+        const uint32_t sig = 0, snap = 65535, link = 1;
+        ofs.write(reinterpret_cast<const char*>(&magic), 4);
+        ofs.write(reinterpret_cast<const char*>(&maj), 2);
+        ofs.write(reinterpret_cast<const char*>(&min), 2);
+        ofs.write(reinterpret_cast<const char*>(&tz), 4);
+        ofs.write(reinterpret_cast<const char*>(&sig), 4);
+        ofs.write(reinterpret_cast<const char*>(&snap), 4);
+        ofs.write(reinterpret_cast<const char*>(&link), 4);
+
+        const uint32_t ts_sec = 1700000000u, ts_usec = 123u;
+        const uint32_t len = static_cast<uint32_t>(pkt.size());
+        ofs.write(reinterpret_cast<const char*>(&ts_sec), 4);
+        ofs.write(reinterpret_cast<const char*>(&ts_usec), 4);
+        ofs.write(reinterpret_cast<const char*>(&len), 4);
+        ofs.write(reinterpret_cast<const char*>(&len), 4);
+        ofs.write(reinterpret_cast<const char*>(pkt.data()), static_cast<std::streamsize>(pkt.size()));
+    }
+
+    size_t seen = 0;
+    std::string err;
+    EXPECT_TRUE(pqc::edge::read_offline_pcap(
+        tmp_pcap, [&](const pqc::edge::PacketView&) { ++seen; }, err));
+    EXPECT_EQ(seen, 1u);
+    std::remove(tmp_pcap.c_str());
+}

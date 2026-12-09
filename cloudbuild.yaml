@@ -1,0 +1,51 @@
+substitutions:
+  _REGION: us-central1
+  _REPO: pqc-scanner
+  _SERVICE: pqc-worker
+
+steps:
+  # 1. Compile full C++20 stack (liboqs AVX2, edge_sensor, cloud_worker, GoogleTest), run ctest, and package slim runtime
+  - id: build-test-and-package
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - cloud_worker/Dockerfile
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+      - .
+
+  # 2. Push runtime image to Artifact Registry
+  - id: push-runtime
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+
+  # 3. Deploy CPU-optimized, scale-to-zero Cloud Run Gen2 service
+  - id: deploy-cloud-run
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+      - --region=${_REGION}
+      - --execution-environment=gen2
+      - --cpu=2
+      - --memory=2Gi
+      - --concurrency=16
+      - --min=0
+      - --max=3
+      - --cpu-throttling
+      - --cpu-boost
+      - --no-allow-unauthenticated
+      - --quiet
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY

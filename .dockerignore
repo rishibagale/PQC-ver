@@ -1,0 +1,9 @@
+.git/
+build/
+.venv/
+tools/
+infra/
+*.pcap
+*.pcapng
+*.db
+*.md
