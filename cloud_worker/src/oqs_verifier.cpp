@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace pqc::worker {
 namespace {
@@ -12,27 +13,59 @@ namespace {
 std::once_flag g_oqs_init_once;
 
 struct OqsKemDeleter {
-    void operator()(OQS_KEM* ptr) const {
+    void operator()(OQS_KEM* ptr) const noexcept {
         if (ptr) OQS_KEM_free(ptr);
     }
 };
 
 struct OqsSigDeleter {
-    void operator()(OQS_SIG* ptr) const {
+    void operator()(OQS_SIG* ptr) const noexcept {
         if (ptr) OQS_SIG_free(ptr);
     }
 };
 
-struct ThreadStopGuard {
+struct ThreadOqsCache {
     bool touched{false};
-    ~ThreadStopGuard() {
+    std::unordered_map<std::string, std::unique_ptr<OQS_KEM, OqsKemDeleter>> kems;
+    std::unordered_map<std::string, std::unique_ptr<OQS_SIG, OqsSigDeleter>> sigs;
+
+    ~ThreadOqsCache() {
+        // Algorithm handles must be destroyed before OQS_thread_stop() tears down per-thread OQS/OpenSSL state.
+        kems.clear();
+        sigs.clear();
         if (touched) {
             OQS_thread_stop();
         }
     }
+
+    OQS_KEM* get_kem(const std::string& alg) {
+        touched = true;
+        if (auto it = kems.find(alg); it != kems.end()) {
+            return it->second.get();
+        }
+        std::unique_ptr<OQS_KEM, OqsKemDeleter> handle(OQS_KEM_new(alg.c_str()));
+        OQS_KEM* raw = handle.get();
+        if (raw) {
+            kems.emplace(alg, std::move(handle));
+        }
+        return raw;
+    }
+
+    OQS_SIG* get_sig(const std::string& alg) {
+        touched = true;
+        if (auto it = sigs.find(alg); it != sigs.end()) {
+            return it->second.get();
+        }
+        std::unique_ptr<OQS_SIG, OqsSigDeleter> handle(OQS_SIG_new(alg.c_str()));
+        OQS_SIG* raw = handle.get();
+        if (raw) {
+            sigs.emplace(alg, std::move(handle));
+        }
+        return raw;
+    }
 };
 
-thread_local ThreadStopGuard tl_oqs_thread_guard;
+thread_local ThreadOqsCache tl_oqs_cache;
 
 const KeyShareEntry* find_pqc_client_share(const ClientHelloMeta& ch, uint16_t target_group) {
     for (const auto& ks : ch.key_shares) {
@@ -46,8 +79,7 @@ std::optional<uint16_t> pick_target_group(const HandshakeArtifact& art) {
         return art.server_hello->selected_group;
     }
     for (const auto& ks : art.client_hello.key_shares) {
-        auto spec = lookup_named_group(ks.group_id);
-        if (spec.has_value() && !spec->kem_alg.empty()) {
+        if (auto spec = lookup_named_group(ks.group_id); spec && !spec->kem_alg.empty()) {
             return ks.group_id;
         }
     }
@@ -57,7 +89,7 @@ std::optional<uint16_t> pick_target_group(const HandshakeArtifact& art) {
 }  // namespace
 
 bool validate_fips203_ek_modulus(std::span<const uint8_t> ek, size_t kem_ek_len) {
-    // FIPS 203 ek = ByteEncode_12(t_hat) [384*k bytes] || rho [32 bytes]
+    // FIPS 203 section 7.2: ek = ByteEncode_12(t_hat) [384*k bytes] || rho [32 bytes]; reject any 12-bit coeff >= q=3329.
     if (ek.size() != kem_ek_len || kem_ek_len <= 32) return false;
     const size_t t_bytes = kem_ek_len - 32;
     if ((t_bytes % 3) != 0) return false;
@@ -79,10 +111,7 @@ OqsVerifier::OqsVerifier() {
     std::call_once(g_oqs_init_once, []() { OQS_init(); });
 }
 
-OqsVerifier::~OqsVerifier() {
-    // OQS_destroy() intentionally omitted here if static lifetime overlaps thread teardown,
-    // or called at clean process exit. Thread resources are cleaned via OQS_thread_stop().
-}
+OqsVerifier::~OqsVerifier() = default;
 
 std::string OqsVerifier::liboqs_version() const {
     const char* ver = OQS_version();
@@ -126,8 +155,7 @@ std::vector<std::string> OqsVerifier::enabled_sigs() const {
 bool OqsVerifier::verify_mlkem_encaps(const std::string& kem_alg,
                                       std::span<const uint8_t> ek,
                                       std::string& detail_out) const {
-    tl_oqs_thread_guard.touched = true;
-    std::unique_ptr<OQS_KEM, OqsKemDeleter> kem(OQS_KEM_new(kem_alg.c_str()));
+    OQS_KEM* kem = tl_oqs_cache.get_kem(kem_alg);
     if (!kem) {
         detail_out = "KEM algorithm disabled in liboqs: " + kem_alg;
         return false;
@@ -139,7 +167,7 @@ bool OqsVerifier::verify_mlkem_encaps(const std::string& kem_alg,
 
     std::vector<uint8_t> ct(kem->length_ciphertext);
     std::vector<uint8_t> ss(kem->length_shared_secret);
-    const OQS_STATUS rc = OQS_KEM_encaps(kem.get(), ct.data(), ss.data(), ek.data());
+    const OQS_STATUS rc = OQS_KEM_encaps(kem, ct.data(), ss.data(), ek.data());
     OQS_MEM_cleanse(ss.data(), ss.size());
     if (rc != OQS_SUCCESS) {
         detail_out = "OQS_KEM_encaps failed for " + kem_alg;
@@ -154,8 +182,7 @@ bool OqsVerifier::verify_mldsa_signature(const std::string& sig_alg,
                                          std::span<const uint8_t> signature,
                                          std::span<const uint8_t> public_key,
                                          std::string& detail_out) const {
-    tl_oqs_thread_guard.touched = true;
-    std::unique_ptr<OQS_SIG, OqsSigDeleter> sig(OQS_SIG_new(sig_alg.c_str()));
+    OQS_SIG* sig = tl_oqs_cache.get_sig(sig_alg);
     if (!sig) {
         detail_out = "SIG algorithm disabled in liboqs: " + sig_alg;
         return false;
@@ -165,7 +192,7 @@ bool OqsVerifier::verify_mldsa_signature(const std::string& sig_alg,
         return false;
     }
     const OQS_STATUS rc = OQS_SIG_verify(
-        sig.get(), message.data(), message.size(),
+        sig, message.data(), message.size(),
         signature.data(), signature.size(), public_key.data());
     if (rc != OQS_SUCCESS) {
         detail_out = "OQS_SIG_verify failed for " + sig_alg;
@@ -184,7 +211,6 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
             res.attempted = true;
             res.kem_alg = std::string(spec->kem_alg);
 
-            // Check ServerHello ciphertext length if ServerHello negotiated this group
             bool server_len_ok = true;
             if (artifact.server_hello.has_value() &&
                 artifact.server_hello->key_share.has_value() &&
@@ -192,7 +218,6 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
                 server_len_ok = (artifact.server_hello->key_share->byte_length == spec->server_kx_len);
             }
 
-            // Locate matching ClientHello key share to verify ek math
             const KeyShareEntry* ch_share = find_pqc_client_share(artifact.client_hello, *group_opt);
             if (!ch_share) {
                 res.kem_length_ok = server_len_ok;
@@ -222,7 +247,6 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
         }
     }
 
-    // Check ML-DSA certificate signature if certificate bytes were observed
     if (!artifact.certificate.leaf_sig_oid.empty()) {
         auto sig_spec = lookup_sig_oid(artifact.certificate.leaf_sig_oid);
         if (sig_spec.has_value() && sig_spec->is_post_quantum) {
@@ -232,8 +256,8 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
             auto sig_bytes = base64_decode(artifact.certificate.signature_b64);
             auto pub = base64_decode(artifact.certificate.issuer_spki_b64);
             if (!tbs.has_value() || !sig_bytes.has_value() || !pub.has_value() ||
-                tbs->empty() || sig_bytes->size() != sig_spec->signature_bytes ||
-                pub->size() != sig_spec->public_key_bytes) {
+                tbs->empty() || sig_bytes->size() > sig_spec->signature_bytes ||
+                sig_bytes->empty() || pub->size() != sig_spec->public_key_bytes) {
                 res.sig_length_ok = false;
                 if (!res.detail.empty()) res.detail += "; ";
                 res.detail += "ML-DSA certificate field/length invalid";

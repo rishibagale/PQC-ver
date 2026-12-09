@@ -1,6 +1,24 @@
 #include "pqc/wire_models.hpp"
 
 namespace pqc {
+namespace {
+
+template <typename T>
+nlohmann::json opt_to_json(const std::optional<T>& opt) {
+    return opt.has_value() ? nlohmann::json(*opt) : nlohmann::json(nullptr);
+}
+
+template <typename T>
+void json_to_opt(const nlohmann::json& j, const char* key, std::optional<T>& out) {
+    const auto it = j.find(key);
+    if (it != j.end() && !it->is_null()) {
+        out = it->get<T>();
+    } else {
+        out.reset();
+    }
+}
+
+}  // namespace
 
 void to_json(nlohmann::json& j, const KeyShareEntry& v) {
     j = nlohmann::json{
@@ -45,10 +63,10 @@ void from_json(const nlohmann::json& j, ClientHelloMeta& v) {
 void to_json(nlohmann::json& j, const ServerHelloMeta& v) {
     j = nlohmann::json{
         {"legacy_version", v.legacy_version},
-        {"negotiated_version", v.negotiated_version.has_value() ? nlohmann::json(*v.negotiated_version) : nlohmann::json(nullptr)},
+        {"negotiated_version", opt_to_json(v.negotiated_version)},
         {"cipher_suite", v.cipher_suite},
-        {"selected_group", v.selected_group.has_value() ? nlohmann::json(*v.selected_group) : nlohmann::json(nullptr)},
-        {"key_share", v.key_share.has_value() ? nlohmann::json(*v.key_share) : nlohmann::json(nullptr)},
+        {"selected_group", opt_to_json(v.selected_group)},
+        {"key_share", opt_to_json(v.key_share)},
         {"is_hello_retry_request", v.is_hello_retry_request},
         {"downgrade_sentinel", v.downgrade_sentinel},
     };
@@ -56,22 +74,10 @@ void to_json(nlohmann::json& j, const ServerHelloMeta& v) {
 
 void from_json(const nlohmann::json& j, ServerHelloMeta& v) {
     v.legacy_version = j.value("legacy_version", uint16_t{0});
-    if (j.contains("negotiated_version") && !j.at("negotiated_version").is_null()) {
-        v.negotiated_version = j.at("negotiated_version").get<uint16_t>();
-    } else {
-        v.negotiated_version = std::nullopt;
-    }
+    json_to_opt(j, "negotiated_version", v.negotiated_version);
     v.cipher_suite = j.value("cipher_suite", uint16_t{0});
-    if (j.contains("selected_group") && !j.at("selected_group").is_null()) {
-        v.selected_group = j.at("selected_group").get<uint16_t>();
-    } else {
-        v.selected_group = std::nullopt;
-    }
-    if (j.contains("key_share") && !j.at("key_share").is_null()) {
-        v.key_share = j.at("key_share").get<KeyShareEntry>();
-    } else {
-        v.key_share = std::nullopt;
-    }
+    json_to_opt(j, "selected_group", v.selected_group);
+    json_to_opt(j, "key_share", v.key_share);
     v.is_hello_retry_request = j.value("is_hello_retry_request", false);
     v.downgrade_sentinel = j.value("downgrade_sentinel", std::string{"NONE"});
 }
@@ -109,7 +115,7 @@ void to_json(nlohmann::json& j, const HandshakeArtifact& v) {
         {"dst_ip", v.dst_ip},
         {"dst_port", v.dst_port},
         {"client_hello", v.client_hello},
-        {"server_hello", v.server_hello.has_value() ? nlohmann::json(*v.server_hello) : nlohmann::json(nullptr)},
+        {"server_hello", opt_to_json(v.server_hello)},
         {"certificate", v.certificate},
         {"had_hello_retry_request", v.had_hello_retry_request},
         {"hrr_dropped_pqc", v.hrr_dropped_pqc},
@@ -124,13 +130,9 @@ void from_json(const nlohmann::json& j, HandshakeArtifact& v) {
     v.dst_ip = j.value("dst_ip", std::string{});
     v.dst_port = j.value("dst_port", uint16_t{0});
     v.client_hello = j.at("client_hello").get<ClientHelloMeta>();
-    if (j.contains("server_hello") && !j.at("server_hello").is_null()) {
-        v.server_hello = j.at("server_hello").get<ServerHelloMeta>();
-    } else {
-        v.server_hello = std::nullopt;
-    }
-    if (j.contains("certificate") && !j.at("certificate").is_null()) {
-        v.certificate = j.at("certificate").get<CertificateMeta>();
+    json_to_opt(j, "server_hello", v.server_hello);
+    if (const auto it = j.find("certificate"); it != j.end() && !it->is_null()) {
+        v.certificate = it->get<CertificateMeta>();
     }
     v.had_hello_retry_request = j.value("had_hello_retry_request", false);
     v.hrr_dropped_pqc = j.value("hrr_dropped_pqc", false);
@@ -190,7 +192,7 @@ void to_json(nlohmann::json& j, const PostureVerdict& v) {
         {"downgrade_reason", v.downgrade_reason},
         {"negotiated_tls_version", v.negotiated_tls_version},
         {"negotiated_cipher_suite", v.negotiated_cipher_suite},
-        {"selected_group_id", v.selected_group_id.has_value() ? nlohmann::json(*v.selected_group_id) : nlohmann::json(nullptr)},
+        {"selected_group_id", opt_to_json(v.selected_group_id)},
         {"selected_group_name", v.selected_group_name},
         {"oqs_validation", v.oqs_validation},
         {"recommendations", v.recommendations},
@@ -210,14 +212,10 @@ void from_json(const nlohmann::json& j, PostureVerdict& v) {
     v.downgrade_reason = j.value("downgrade_reason", std::string{});
     v.negotiated_tls_version = j.value("negotiated_tls_version", std::string{});
     v.negotiated_cipher_suite = j.value("negotiated_cipher_suite", std::string{});
-    if (j.contains("selected_group_id") && !j.at("selected_group_id").is_null()) {
-        v.selected_group_id = j.at("selected_group_id").get<uint16_t>();
-    } else {
-        v.selected_group_id = std::nullopt;
-    }
+    json_to_opt(j, "selected_group_id", v.selected_group_id);
     v.selected_group_name = j.value("selected_group_name", std::string{});
-    if (j.contains("oqs_validation")) {
-        v.oqs_validation = j.at("oqs_validation").get<OqsValidationResult>();
+    if (const auto it = j.find("oqs_validation"); it != j.end() && !it->is_null()) {
+        v.oqs_validation = it->get<OqsValidationResult>();
     }
     v.recommendations = j.value("recommendations", std::vector<std::string>{});
 }
@@ -239,8 +237,8 @@ void from_json(const nlohmann::json& j, BatchResponse& v) {
     v.avx2_accelerated = j.value("avx2_accelerated", false);
     v.processing_ms = j.value("processing_ms", 0.0);
     v.verdicts = j.value("verdicts", std::vector<PostureVerdict>{});
-    if (j.contains("cyclonedx_cbom")) {
-        v.cyclonedx_cbom = j.at("cyclonedx_cbom");
+    if (const auto it = j.find("cyclonedx_cbom"); it != j.end()) {
+        v.cyclonedx_cbom = *it;
     }
 }
 

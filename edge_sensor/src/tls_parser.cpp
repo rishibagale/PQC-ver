@@ -1,136 +1,112 @@
 #include "edge/tls_parser.hpp"
 #include "pqc/constants.hpp"
+#include "pqc/wire_cursor.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace pqc::edge {
 namespace {
 
-uint16_t read_u16(std::span<const uint8_t> s, size_t off) {
-    return static_cast<uint16_t>((uint16_t(s[off]) << 8) | s[off + 1]);
-}
-
-uint32_t read_u24(std::span<const uint8_t> s, size_t off) {
-    return (uint32_t(s[off]) << 16) | (uint32_t(s[off + 1]) << 8) | uint32_t(s[off + 2]);
-}
-
-bool parse_u16_list_prefixed2(std::span<const uint8_t> data, std::vector<uint16_t>& out) {
-    if (data.size() < 2) return false;
-    const size_t byte_len = read_u16(data, 0);
-    if (2 + byte_len > data.size() || (byte_len % 2) != 0) return false;
-    out.reserve(out.size() + byte_len / 2);
-    for (size_t pos = 2; pos < 2 + byte_len; pos += 2) {
-        out.push_back(read_u16(data, pos));
+void parse_u16_list_prefixed2(std::span<const uint8_t> data, std::vector<uint16_t>& out) {
+    WireCursor cur(data);
+    auto list_opt = cur.subcursor_u16();
+    if (!list_opt || (list_opt->remaining() % 2) != 0) return;
+    out.reserve(out.size() + list_opt->remaining() / 2);
+    while (auto v = list_opt->be16()) {
+        out.push_back(*v);
     }
-    return true;
 }
 
 void parse_sni_extension(std::span<const uint8_t> data, std::string& out_sni) {
-    if (data.size() < 2) return;
-    const size_t list_len = read_u16(data, 0);
-    if (2 + list_len > data.size()) return;
-    size_t pos = 2;
-    const size_t end = 2 + list_len;
-    while (pos + 3 <= end) {
-        const uint8_t name_type = data[pos];
-        const uint16_t name_len = read_u16(data, pos + 1);
-        pos += 3;
-        if (pos + name_len > end) return;
-        if (name_type == 0x00 && name_len > 0 && name_len <= 255) {
-            out_sni.assign(reinterpret_cast<const char*>(data.data() + pos), name_len);
+    WireCursor cur(data);
+    auto list_opt = cur.subcursor_u16();
+    if (!list_opt) return;
+    while (!list_opt->empty()) {
+        auto type = list_opt->u8();
+        auto len = list_opt->be16();
+        if (!type || !len) return;
+        auto name_bytes = list_opt->take(*len);
+        if (!name_bytes) return;
+        if (*type == 0x00 && !name_bytes->empty() && name_bytes->size() <= 255) {
+            out_sni.assign(reinterpret_cast<const char*>(name_bytes->data()), name_bytes->size());
             return;
         }
-        pos += name_len;
     }
 }
 
 void parse_key_share_client(std::span<const uint8_t> data, std::vector<KeyShareEntry>& out) {
-    if (data.size() < 2) return;
-    const size_t total_len = read_u16(data, 0);
-    if (2 + total_len > data.size()) return;
-    size_t pos = 2;
-    const size_t end = 2 + total_len;
-    while (pos + 4 <= end) {
-        const uint16_t group_id = read_u16(data, pos);
-        const uint16_t kx_len = read_u16(data, pos + 2);
-        pos += 4;
-        if (pos + kx_len > end || kx_len > kMaxKeyShareBytes) return;
-        auto raw_kx = data.subspan(pos, kx_len);
+    WireCursor cur(data);
+    auto list_opt = cur.subcursor_u16();
+    if (!list_opt) return;
+    while (!list_opt->empty()) {
+        auto gid = list_opt->be16();
+        auto kx_len = list_opt->be16();
+        if (!gid || !kx_len || *kx_len > kMaxKeyShareBytes) return;
+        auto kx_bytes = list_opt->take(*kx_len);
+        if (!kx_bytes) return;
         out.push_back(KeyShareEntry{
-            group_id,
-            named_group_label(group_id),
-            kx_len,
-            base64_encode(raw_kx),
+            *gid,
+            named_group_label(*gid),
+            *kx_len,
+            base64_encode(*kx_bytes),
         });
-        pos += kx_len;
     }
 }
 
 std::optional<ClientHelloMeta> parse_client_hello(std::span<const uint8_t> body) {
-    // version(2) + random(32) + sid_len(1)
-    if (body.size() < 35) return std::nullopt;
+    WireCursor cur(body);
+    auto legacy_ver = cur.be16();
+    auto random_span = cur.take(32);
+    auto sid_cur = cur.subcursor_u8();
+    auto cs_cur = cur.subcursor_u16();
+    auto comp_cur = cur.subcursor_u8();
+    if (!legacy_ver || !random_span || !sid_cur || !cs_cur || !comp_cur) return std::nullopt;
+    if ((cs_cur->remaining() % 2) != 0) return std::nullopt;
+
     ClientHelloMeta ch;
-    ch.legacy_version = read_u16(body, 0);
-    size_t pos = 34;
-
-    const uint8_t sid_len = body[pos++];
-    if (pos + sid_len + 2 > body.size()) return std::nullopt;
-    pos += sid_len;
-
-    const uint16_t cs_len = read_u16(body, pos);
-    pos += 2;
-    if (pos + cs_len + 1 > body.size() || (cs_len % 2) != 0) return std::nullopt;
-    ch.cipher_suites.reserve(cs_len / 2);
-    for (size_t i = 0; i < cs_len; i += 2) {
-        ch.cipher_suites.push_back(read_u16(body, pos + i));
+    ch.legacy_version = *legacy_ver;
+    ch.cipher_suites.reserve(cs_cur->remaining() / 2);
+    while (auto suite = cs_cur->be16()) {
+        ch.cipher_suites.push_back(*suite);
     }
-    pos += cs_len;
 
-    const uint8_t comp_len = body[pos++];
-    if (pos + comp_len > body.size()) return std::nullopt;
-    pos += comp_len;
+    if (cur.empty()) return ch;
+    auto exts_cur = cur.subcursor_u16();
+    if (!exts_cur) return std::nullopt;
 
-    if (pos == body.size()) return ch;  // No extensions
-    if (pos + 2 > body.size()) return std::nullopt;
-    const uint16_t exts_len = read_u16(body, pos);
-    pos += 2;
-    if (pos + exts_len > body.size()) return std::nullopt;
+    while (!exts_cur->empty()) {
+        auto ext_type = exts_cur->be16();
+        auto ext_len = exts_cur->be16();
+        if (!ext_type || !ext_len) return std::nullopt;
+        auto ext_body = exts_cur->take(*ext_len);
+        if (!ext_body) return std::nullopt;
 
-    const size_t exts_end = pos + exts_len;
-    while (pos + 4 <= exts_end) {
-        const uint16_t ext_type = read_u16(body, pos);
-        const uint16_t ext_len = read_u16(body, pos + 2);
-        pos += 4;
-        if (pos + ext_len > exts_end) return std::nullopt;
-        auto ext_data = body.subspan(pos, ext_len);
-        pos += ext_len;
-
-        switch (ext_type) {
+        switch (*ext_type) {
             case kExtServerName:
-                parse_sni_extension(ext_data, ch.sni);
+                parse_sni_extension(*ext_body, ch.sni);
                 break;
             case kExtSupportedGroups:
-                parse_u16_list_prefixed2(ext_data, ch.supported_groups);
+                parse_u16_list_prefixed2(*ext_body, ch.supported_groups);
                 break;
             case kExtSignatureAlgorithms:
-                parse_u16_list_prefixed2(ext_data, ch.signature_algorithms);
+                parse_u16_list_prefixed2(*ext_body, ch.signature_algorithms);
                 break;
             case kExtSignatureAlgorithmsCert:
-                parse_u16_list_prefixed2(ext_data, ch.signature_algorithms_cert);
+                parse_u16_list_prefixed2(*ext_body, ch.signature_algorithms_cert);
                 break;
-            case kExtSupportedVersions:
-                if (!ext_data.empty()) {
-                    const size_t ver_len = ext_data[0];
-                    if (1 + ver_len <= ext_data.size() && (ver_len % 2) == 0) {
-                        for (size_t i = 1; i < 1 + ver_len; i += 2) {
-                            ch.supported_versions.push_back(read_u16(ext_data, i));
-                        }
+            case kExtSupportedVersions: {
+                WireCursor sv(*ext_body);
+                if (auto vers = sv.subcursor_u8(); vers && (vers->remaining() % 2) == 0) {
+                    while (auto v = vers->be16()) {
+                        ch.supported_versions.push_back(*v);
                     }
                 }
                 break;
+            }
             case kExtKeyShare:
-                parse_key_share_client(ext_data, ch.key_shares);
+                parse_key_share_client(*ext_body, ch.key_shares);
                 break;
             default:
                 break;
@@ -140,16 +116,22 @@ std::optional<ClientHelloMeta> parse_client_hello(std::span<const uint8_t> body)
 }
 
 std::optional<ServerHelloMeta> parse_server_hello(std::span<const uint8_t> body) {
-    // version(2) + random(32) + sid_len(1)
-    if (body.size() < 35) return std::nullopt;
-    ServerHelloMeta sh;
-    sh.legacy_version = read_u16(body, 0);
+    WireCursor cur(body);
+    auto legacy_ver = cur.be16();
+    auto random_bytes = cur.take(32);
+    auto sid_cur = cur.subcursor_u8();
+    auto cipher = cur.be16();
+    auto comp = cur.u8();
+    if (!legacy_ver || !random_bytes || !sid_cur || !cipher || !comp) return std::nullopt;
 
-    auto random_bytes = body.subspan(2, 32);
-    if (std::equal(random_bytes.begin(), random_bytes.end(), kHelloRetryRequestRandom.begin())) {
+    ServerHelloMeta sh;
+    sh.legacy_version = *legacy_ver;
+    sh.cipher_suite = *cipher;
+
+    if (std::equal(random_bytes->begin(), random_bytes->end(), kHelloRetryRequestRandom.begin())) {
         sh.is_hello_retry_request = true;
     } else {
-        auto tail8 = random_bytes.subspan(24, 8);
+        auto tail8 = random_bytes->subspan(24, 8);
         if (std::equal(tail8.begin(), tail8.end(), kDowngradeTls12Sentinel.begin())) {
             sh.downgrade_sentinel = "TLS12";
         } else if (std::equal(tail8.begin(), tail8.end(), kDowngradeTls11Sentinel.begin())) {
@@ -157,49 +139,37 @@ std::optional<ServerHelloMeta> parse_server_hello(std::span<const uint8_t> body)
         }
     }
 
-    size_t pos = 34;
-    const uint8_t sid_len = body[pos++];
-    if (pos + sid_len + 3 > body.size()) return std::nullopt;
-    pos += sid_len;
-
-    sh.cipher_suite = read_u16(body, pos);
-    pos += 2;
-    ++pos;  // compression method
-
-    if (pos == body.size()) {
+    if (cur.empty()) {
         sh.negotiated_version = sh.legacy_version;
         return sh;
     }
-    if (pos + 2 > body.size()) return std::nullopt;
-    const uint16_t exts_len = read_u16(body, pos);
-    pos += 2;
-    if (pos + exts_len > body.size()) return std::nullopt;
+    auto exts_cur = cur.subcursor_u16();
+    if (!exts_cur) return std::nullopt;
 
-    const size_t exts_end = pos + exts_len;
-    while (pos + 4 <= exts_end) {
-        const uint16_t ext_type = read_u16(body, pos);
-        const uint16_t ext_len = read_u16(body, pos + 2);
-        pos += 4;
-        if (pos + ext_len > exts_end) return std::nullopt;
-        auto ext_data = body.subspan(pos, ext_len);
-        pos += ext_len;
+    while (!exts_cur->empty()) {
+        auto ext_type = exts_cur->be16();
+        auto ext_len = exts_cur->be16();
+        if (!ext_type || !ext_len) return std::nullopt;
+        auto ext_data = exts_cur->take(*ext_len);
+        if (!ext_data) return std::nullopt;
 
-        if (ext_type == kExtSupportedVersions && ext_data.size() == 2) {
-            sh.negotiated_version = read_u16(ext_data, 0);
-        } else if (ext_type == kExtKeyShare) {
-            if (sh.is_hello_retry_request && ext_data.size() == 2) {
-                sh.selected_group = read_u16(ext_data, 0);
-            } else if (ext_data.size() >= 4) {
-                const uint16_t group_id = read_u16(ext_data, 0);
-                const uint16_t kx_len = read_u16(ext_data, 2);
-                if (4u + kx_len <= ext_data.size() && kx_len <= kMaxKeyShareBytes) {
-                    sh.selected_group = group_id;
-                    sh.key_share = KeyShareEntry{
-                        group_id,
-                        named_group_label(group_id),
-                        kx_len,
-                        base64_encode(ext_data.subspan(4, kx_len)),
-                    };
+        if (*ext_type == kExtSupportedVersions && ext_data->size() == 2) {
+            sh.negotiated_version = WireCursor(*ext_data).be16();
+        } else if (*ext_type == kExtKeyShare) {
+            WireCursor ks(*ext_data);
+            if (sh.is_hello_retry_request && ext_data->size() == 2) {
+                sh.selected_group = ks.be16();
+            } else if (auto gid = ks.be16()) {
+                if (auto kx_len = ks.be16(); kx_len && *kx_len <= kMaxKeyShareBytes) {
+                    if (auto raw_kx = ks.take(*kx_len)) {
+                        sh.selected_group = *gid;
+                        sh.key_share = KeyShareEntry{
+                            *gid,
+                            named_group_label(*gid),
+                            *kx_len,
+                            base64_encode(*raw_kx),
+                        };
+                    }
                 }
             }
         }
@@ -211,7 +181,6 @@ std::optional<ServerHelloMeta> parse_server_hello(std::span<const uint8_t> body)
     return sh;
 }
 
-// Minimal DER TLV walker for zero-OpenSSL edge X.509 metadata extraction
 struct DerTlv {
     uint8_t tag{};
     std::span<const uint8_t> tlv;
@@ -223,6 +192,7 @@ bool read_der_tlv(std::span<const uint8_t> in, size_t& offset, DerTlv& out) {
     const size_t start = offset;
     const uint8_t tag = in[offset++];
     if (offset >= in.size()) return false;
+
     const uint8_t len_byte = in[offset++];
     size_t val_len = 0;
     if ((len_byte & 0x80u) == 0) {
@@ -234,7 +204,8 @@ bool read_der_tlv(std::span<const uint8_t> in, size_t& offset, DerTlv& out) {
             val_len = (val_len << 8) | in[offset++];
         }
     }
-    if (offset + val_len > in.size()) return false;
+    if (val_len > in.size() - offset) return false;
+
     out.tag = tag;
     out.value = in.subspan(offset, val_len);
     offset += val_len;
@@ -242,23 +213,66 @@ bool read_der_tlv(std::span<const uint8_t> in, size_t& offset, DerTlv& out) {
     return true;
 }
 
+// X.690 section 8.19.4 base-128 OID decoder (fixes 2.x second_arc >= 40 and guards shift overflow).
 std::string decode_oid(std::span<const uint8_t> bytes) {
     if (bytes.empty()) return {};
-    std::string oid = std::to_string(bytes[0] / 40) + "." + std::to_string(bytes[0] % 40);
+
+    size_t idx = 0;
+    uint64_t first_sub = 0;
+    while (idx < bytes.size()) {
+        if (first_sub > (std::numeric_limits<uint64_t>::max() >> 7)) return {};
+        first_sub = (first_sub << 7) | (bytes[idx] & 0x7Fu);
+        if ((bytes[idx++] & 0x80u) == 0) break;
+        if (idx == bytes.size()) return {};
+    }
+
+    std::string oid = (first_sub < 80)
+                          ? (std::to_string(first_sub / 40) + "." + std::to_string(first_sub % 40))
+                          : ("2." + std::to_string(first_sub - 80));
+
     uint64_t val = 0;
-    for (size_t i = 1; i < bytes.size(); ++i) {
-        val = (val << 7) | (bytes[i] & 0x7Fu);
-        if ((bytes[i] & 0x80u) == 0) {
+    bool in_arc = false;
+    for (; idx < bytes.size(); ++idx) {
+        if (val > (std::numeric_limits<uint64_t>::max() >> 7)) return {};
+        val = (val << 7) | (bytes[idx] & 0x7Fu);
+        in_arc = true;
+        if ((bytes[idx] & 0x80u) == 0) {
             oid += "." + std::to_string(val);
             val = 0;
+            in_arc = false;
         }
     }
+    if (in_arc) return {};
     return oid;
+}
+
+std::string extract_common_name(std::span<const uint8_t> subject_seq_val) {
+    size_t rdn_off = 0;
+    DerTlv rdn_set;
+    while (read_der_tlv(subject_seq_val, rdn_off, rdn_set)) {
+        if (rdn_set.tag != 0x31) continue;
+        size_t atv_off = 0;
+        DerTlv atv_seq;
+        while (read_der_tlv(rdn_set.value, atv_off, atv_seq)) {
+            if (atv_seq.tag != 0x30) continue;
+            size_t item_off = 0;
+            DerTlv oid_tlv, val_tlv;
+            if (!read_der_tlv(atv_seq.value, item_off, oid_tlv) || oid_tlv.tag != 0x06) continue;
+            if (!read_der_tlv(atv_seq.value, item_off, val_tlv)) continue;
+            if (decode_oid(oid_tlv.value) == "2.5.4.3" && !val_tlv.value.empty() &&
+                val_tlv.value.size() <= 255) {
+                return std::string(reinterpret_cast<const char*>(val_tlv.value.data()),
+                                   val_tlv.value.size());
+            }
+        }
+    }
+    return {};
 }
 
 struct ExtractedCertFields {
     std::string sig_oid;
     std::string spki_oid;
+    std::string subject_cn;
     std::span<const uint8_t> tbs_tlv;
     std::span<const uint8_t> sig_bytes;
     std::span<const uint8_t> spki_key_bytes;
@@ -273,13 +287,14 @@ std::optional<ExtractedCertFields> extract_der_cert_fields(std::span<const uint8
     DerTlv tbs_seq, sig_alg_seq, sig_bits;
     if (!read_der_tlv(cert_seq.value, c_off, tbs_seq) || tbs_seq.tag != 0x30) return std::nullopt;
     if (!read_der_tlv(cert_seq.value, c_off, sig_alg_seq) || sig_alg_seq.tag != 0x30) return std::nullopt;
-    if (!read_der_tlv(cert_seq.value, c_off, sig_bits) || sig_bits.tag != 0x03 || sig_bits.value.empty()) {
+    if (!read_der_tlv(cert_seq.value, c_off, sig_bits) || sig_bits.tag != 0x03 ||
+        sig_bits.value.empty() || sig_bits.value[0] != 0) {
         return std::nullopt;
     }
 
     ExtractedCertFields res;
     res.tbs_tlv = tbs_seq.tlv;
-    res.sig_bytes = sig_bits.value.subspan(1);  // skip unused-bits byte
+    res.sig_bytes = sig_bits.value.subspan(1);
 
     size_t alg_off = 0;
     DerTlv oid_tlv;
@@ -287,17 +302,21 @@ std::optional<ExtractedCertFields> extract_der_cert_fields(std::span<const uint8
         res.sig_oid = decode_oid(oid_tlv.value);
     }
 
-    // Walk TBS SEQUENCE: [0] version?, serial, signature, issuer, validity, subject, subjectPublicKeyInfo
+    // TBS SEQUENCE layout: [0] version?, serialNumber, signature, issuer, validity, subject, spki
     size_t t_off = 0;
     DerTlv field;
     if (!read_der_tlv(tbs_seq.value, t_off, field)) return res;
-    if (field.tag == 0xA0) {  // explicit [0] version
+    if (field.tag == 0xA0) {
         if (!read_der_tlv(tbs_seq.value, t_off, field)) return res;
     }
-    // field is serialNumber; skip signature, issuer, validity, subject (4 fields)
+    // Skip signature, issuer, validity; capture subject (4th field after serialNumber)
     for (int i = 0; i < 4; ++i) {
         if (!read_der_tlv(tbs_seq.value, t_off, field)) return res;
     }
+    if (field.tag == 0x30) {
+        res.subject_cn = extract_common_name(field.value);
+    }
+
     DerTlv spki_seq;
     if (read_der_tlv(tbs_seq.value, t_off, spki_seq) && spki_seq.tag == 0x30) {
         size_t s_off = 0;
@@ -309,7 +328,8 @@ std::optional<ExtractedCertFields> extract_der_cert_fields(std::span<const uint8
                 res.spki_oid = decode_oid(spki_oid.value);
             }
         }
-        if (read_der_tlv(spki_seq.value, s_off, spki_bits) && spki_bits.tag == 0x03 && !spki_bits.value.empty()) {
+        if (read_der_tlv(spki_seq.value, s_off, spki_bits) && spki_bits.tag == 0x03 &&
+            !spki_bits.value.empty() && spki_bits.value[0] == 0) {
             res.spki_key_bytes = spki_bits.value.subspan(1);
         }
     }
@@ -317,20 +337,17 @@ std::optional<ExtractedCertFields> extract_der_cert_fields(std::span<const uint8
 }
 
 std::optional<CertificateMeta> parse_tls12_certificate_msg(std::span<const uint8_t> body) {
-    if (body.size() < 3) return std::nullopt;
-    const uint32_t list_len = read_u24(body, 0);
-    if (3u + list_len > body.size()) return std::nullopt;
+    WireCursor cur(body);
+    auto list_cur = cur.subcursor_u24();
+    if (!list_cur) return std::nullopt;
 
     std::vector<std::vector<uint8_t>> der_certs;
-    size_t pos = 3;
-    const size_t end = 3 + list_len;
-    while (pos + 3 <= end) {
-        const uint32_t cert_len = read_u24(body, pos);
-        pos += 3;
-        if (pos + cert_len > end) return std::nullopt;
-        der_certs.emplace_back(body.begin() + static_cast<ptrdiff_t>(pos),
-                               body.begin() + static_cast<ptrdiff_t>(pos + cert_len));
-        pos += cert_len;
+    while (!list_cur->empty()) {
+        auto len = list_cur->be24();
+        if (!len) return std::nullopt;
+        auto cert_bytes = list_cur->take(*len);
+        if (!cert_bytes) return std::nullopt;
+        der_certs.emplace_back(cert_bytes->begin(), cert_bytes->end());
     }
     return parse_der_certificate_chain(der_certs, "TLS12_CLEARTEXT");
 }
@@ -348,6 +365,7 @@ std::optional<CertificateMeta> parse_der_certificate_chain(
     auto leaf = extract_der_cert_fields(der_certs[0]);
     if (!leaf.has_value()) return std::nullopt;
 
+    meta.subject_cn = leaf->subject_cn;
     meta.leaf_sig_oid = leaf->sig_oid;
     meta.leaf_spki_oid = leaf->spki_oid;
     meta.tbs_cert_b64 = base64_encode(leaf->tbs_tlv);
@@ -369,7 +387,6 @@ std::optional<CertificateMeta> parse_der_certificate_chain(
             }
         }
     } else if (!leaf->spki_key_bytes.empty()) {
-        // Self-signed single certificate
         meta.issuer_spki_b64 = base64_encode(leaf->spki_key_bytes);
     }
 
@@ -382,79 +399,66 @@ TlsStreamParseResult parse_tls_stream(std::span<const uint8_t> stream_bytes) {
     std::vector<size_t> rec_end_in_hs;
     std::vector<size_t> rec_end_in_stream;
 
-    size_t offset = 0;
-    while (offset + 5 <= stream_bytes.size()) {
-        const uint8_t content_type = stream_bytes[offset];
-        const uint16_t rec_len = read_u16(stream_bytes, offset + 3);
-        if (rec_len > 18432u) {  // TLS 1.3 allows up to 16384 + 256 overhead; allow margin
+    WireCursor rec_cur(stream_bytes);
+    while (rec_cur.remaining() >= 5) {
+        const auto ct = rec_cur.u8();
+        const auto legacy_ver = rec_cur.be16();
+        const auto rec_len = rec_cur.be16();
+        if (!ct || !legacy_ver || !rec_len) break;
+        const uint8_t content_type = *ct;
+        if (*rec_len > 18432u) {
             result.parse_error = true;
             break;
         }
-        if (offset + 5 + rec_len > stream_bytes.size()) {
-            break;  // Wait for remaining TCP segments
+        auto payload = rec_cur.take(*rec_len);
+        if (!payload) {
+            // Rewind 5-byte record header so caller retains the partial record for future TCP segments.
+            break;
         }
 
         if (content_type == kTlsContentHandshake) {
-            auto payload = stream_bytes.subspan(offset + 5, rec_len);
-            handshake_buf.insert(handshake_buf.end(), payload.begin(), payload.end());
-            offset += 5 + rec_len;
+            handshake_buf.insert(handshake_buf.end(), payload->begin(), payload->end());
             rec_end_in_hs.push_back(handshake_buf.size());
-            rec_end_in_stream.push_back(offset);
-        } else if (content_type == 0x14) {  // ChangeCipherSpec
-            offset += 5 + rec_len;
-            if (handshake_buf.empty()) {
-                result.bytes_consumed = offset;
-            }
-        } else if (content_type == 0x17) {  // ApplicationData (encrypted TLS 1.3 handshake/app traffic)
+            rec_end_in_stream.push_back(rec_cur.position());
+        } else if (content_type == 0x14u) {
+            if (handshake_buf.empty()) result.bytes_consumed = rec_cur.position();
+        } else if (content_type == 0x17u) {
             result.saw_application_data = true;
-            offset += 5 + rec_len;
-            if (handshake_buf.empty()) {
-                result.bytes_consumed = offset;
-            }
+            if (handshake_buf.empty()) result.bytes_consumed = rec_cur.position();
             break;
         } else {
-            // Alert (0x15) or non-TLS traffic
-            offset += 5 + rec_len;
-            if (handshake_buf.empty()) {
-                result.bytes_consumed = offset;
-            }
-            if (content_type != 0x15) {
-                result.parse_error = true;
-            }
+            if (handshake_buf.empty()) result.bytes_consumed = rec_cur.position();
+            if (content_type != 0x15u) result.parse_error = true;
             break;
         }
     }
 
-    size_t hs_pos = 0;
+    WireCursor hs_cur(handshake_buf);
     size_t last_clean_hs_end = 0;
-    std::span<const uint8_t> hs_span(handshake_buf);
-    while (hs_pos + 4 <= hs_span.size()) {
-        const uint8_t msg_type = hs_span[hs_pos];
-        const uint32_t msg_len = read_u24(hs_span, hs_pos + 1);
-        if (msg_len > kMaxTlsHandshakeBytes) {
+    while (hs_cur.remaining() >= 4) {
+        const auto msg_type = hs_cur.u8();
+        const auto msg_len = hs_cur.be24();
+        if (!msg_type || !msg_len) break;
+        if (*msg_len > kMaxTlsHandshakeBytes) {
             result.parse_error = true;
             break;
         }
-        if (hs_pos + 4 + msg_len > hs_span.size()) {
-            break;  // Wait for remaining TLS records / TCP segments
-        }
-        auto body = hs_span.subspan(hs_pos + 4, msg_len);
-        hs_pos += 4 + msg_len;
-        last_clean_hs_end = hs_pos;
+        auto body = hs_cur.take(*msg_len);
+        if (!body) break;
+        last_clean_hs_end = hs_cur.position();
 
         ParsedHandshakeMsg parsed;
-        parsed.msg_type = msg_type;
-        if (msg_type == kTlsHandshakeClientHello) {
-            parsed.client_hello = parse_client_hello(body);
-        } else if (msg_type == kTlsHandshakeServerHello) {
-            parsed.server_hello = parse_server_hello(body);
-        } else if (msg_type == kTlsHandshakeCertificate) {
-            parsed.certificate = parse_tls12_certificate_msg(body);
+        parsed.msg_type = *msg_type;
+        if (*msg_type == kTlsHandshakeClientHello) {
+            parsed.client_hello = parse_client_hello(*body);
+        } else if (*msg_type == kTlsHandshakeServerHello) {
+            parsed.server_hello = parse_server_hello(*body);
+        } else if (*msg_type == kTlsHandshakeCertificate) {
+            parsed.certificate = parse_tls12_certificate_msg(*body);
         }
         result.messages.push_back(std::move(parsed));
     }
 
-    // Advance stream bytes_consumed only across full TLS records that finished cleanly
     if (last_clean_hs_end > 0) {
         for (size_t i = 0; i < rec_end_in_hs.size(); ++i) {
             if (rec_end_in_hs[i] <= last_clean_hs_end) {

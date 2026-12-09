@@ -2,9 +2,9 @@
 
 #include "pqc/wire_models.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,21 +15,44 @@ namespace pqc::edge {
 
 struct PacketView {
     uint64_t timestamp_us{};
-    uint32_t link_type{1};  // DLT_EN10MB = 1, DLT_RAW = 101/12, DLT_LINUX_SLL = 113
+    uint32_t link_type{1};  // DLT_EN10MB=1, DLT_RAW=12/101, DLT_LINUX_SLL=113, DLT_LINUX_SLL2=276
     std::span<const uint8_t> frame;
+};
+
+struct FlowTuple {
+    uint8_t af{4};
+    std::array<uint8_t, 16> ip_lo{};
+    std::array<uint8_t, 16> ip_hi{};
+    uint16_t port_lo{};
+    uint16_t port_hi{};
+
+    bool operator==(const FlowTuple&) const noexcept = default;
+};
+
+struct FlowTupleHash {
+    size_t operator()(const FlowTuple& key) const noexcept;
+};
+
+struct TcpSegmentSlot {
+    uint32_t seq{};
+    std::vector<uint8_t> data;
 };
 
 struct TcpDirectionBuffer {
     bool initialized{false};
     uint32_t next_seq{};
     std::vector<uint8_t> stream_bytes;
-    std::map<uint32_t, std::vector<uint8_t>> ooo_segments;
+    // Small unsorted slot vector avoids per-segment RB-tree allocations and handles 32-bit seq wrap cleanly.
+    std::vector<TcpSegmentSlot> ooo_segments;
     size_t buffered_ooo_bytes{};
     bool closed_or_done{false};
 };
 
 struct FlowContext {
     std::string flow_id;
+    std::array<uint8_t, 16> client_ip_bytes{};
+    std::array<uint8_t, 16> server_ip_bytes{};
+    uint8_t af{4};
     std::string client_ip;
     uint16_t client_port{};
     std::string server_ip;
@@ -60,26 +83,33 @@ public:
     void flush_expired(uint64_t now_us);
     void flush_all();
 
-    size_t active_flow_count() const { return flows_.size(); }
-    uint64_t dropped_flows_count() const { return dropped_flows_; }
+    [[nodiscard]] size_t active_flow_count() const noexcept { return flows_.size(); }
+    [[nodiscard]] uint64_t dropped_flows_count() const noexcept { return dropped_flows_; }
 
 private:
-    static std::string make_canonical_key(std::string_view ip_a, uint16_t port_a,
-                                          std::string_view ip_b, uint16_t port_b,
-                                          bool& a_is_first);
-    void process_tcp_segment(std::string_view src_ip, uint16_t src_port,
-                             std::string_view dst_ip, uint16_t dst_port,
+    struct ParsedEndpoint {
+        uint8_t af{4};
+        std::array<uint8_t, 16> ip{};
+        uint16_t port{};
+    };
+
+    static FlowTuple make_canonical_tuple(const ParsedEndpoint& a, const ParsedEndpoint& b);
+    static std::string format_ip(uint8_t af, const std::array<uint8_t, 16>& bytes);
+
+    void process_tcp_segment(const ParsedEndpoint& src, const ParsedEndpoint& dst,
                              uint32_t seq, uint8_t tcp_flags,
                              std::span<const uint8_t> payload, uint64_t ts_us);
     void append_tcp_bytes(TcpDirectionBuffer& dir, uint32_t seq,
                           std::span<const uint8_t> payload);
+    void drain_ooo(TcpDirectionBuffer& dir);
     void parse_flow_tls(FlowContext& flow, bool from_client);
     void maybe_emit(FlowContext& flow, bool force);
+    void reap_capacity(uint64_t now_us);
 
     ArtifactCallback on_artifact_;
     size_t max_flows_;
     uint64_t flow_ttl_us_;
-    std::unordered_map<std::string, FlowContext> flows_;
+    std::unordered_map<FlowTuple, FlowContext, FlowTupleHash> flows_;
     uint64_t dropped_flows_{0};
 };
 

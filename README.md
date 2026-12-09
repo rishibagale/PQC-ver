@@ -132,8 +132,9 @@ PQC_project/
 │
 ├── shared/                              # pqc_shared static library (protocol truth & wire schemas)
 │   ├── include/pqc/
-│   │   ├── constants.hpp                # Canonical TLS IDs, limits (kMaxBatchDecompressedBytes=16MiB), Base64 helpers
+│   │   ├── constants.hpp                # Canonical TLS IDs, RFC 4122 UUIDv4 generator, Base64 helpers
 │   │   ├── gzip.hpp                     # Bounded zlib compress/decompress API (zip-bomb defense)
+│   │   ├── wire_cursor.hpp              # Zero-copy bounds-checked big-endian binary WireCursor
 │   │   └── wire_models.hpp              # ClientHelloMeta, ServerHelloMeta, CertificateMeta, HandshakeArtifact, PostureVerdict
 │   └── src/
 │       ├── constants.cpp                # IANA NamedGroup table (RFC 10024, FIPS 203, draft 0x6399, classical) & FIPS 204 OIDs
@@ -146,8 +147,8 @@ PQC_project/
 │       ├── main.cpp                     # CLI parser, SIGINT/SIGTERM handling, JSONL writer
 │       ├── pcap_reader.cpp              # Built-in offline .pcap/.pcapng-header check + conditional libpcap live capture
 │       ├── tcp_reassembler.cpp          # 4-tuple bidirectional TCP stream tracker & HRR PQC-drop detector
-│       ├── tls_parser.cpp               # Bounds-checked TLS 1.0-1.3 handshake + DER X.509 TLV metadata extractor
-│       └── async_batcher.cpp            # jthread batch queue, CurlTransportClient, backoff retries, SQLite spooler
+│       ├── tls_parser.cpp               # WireCursor TLS 1.0-1.3 handshake + DER X.509 CN/OID metadata extractor
+│       └── async_batcher.cpp            # jthread batch queue, CurlTransportClient, WAL SQLite spooler
 │
 ├── cloud_worker/                        # pqc_worker microservice & pqc_worker_lib (liboqs 0.16.0 AVX2)
 │   ├── Dockerfile                       # Multi-stage debian:bookworm-slim build & non-root UID 10001 runtime
@@ -155,15 +156,16 @@ PQC_project/
 │   ├── include/worker/                  # oqs_verifier.hpp, classifier.hpp, server.hpp
 │   └── src/
 │       ├── main.cpp                     # Worker entrypoint (0.0.0.0:${PORT:-8080}, PQC_BEARER_TOKEN)
-│       ├── oqs_verifier.cpp             # OQS_init(), thread_local OQS_thread_stop(), FIPS 203 modulus, encaps & sig verify
+│       ├── oqs_verifier.cpp             # Thread-local OQS_KEM/OQS_SIG cache, OQS_thread_stop(), FIPS 203 & ML-DSA verify
 │       ├── classifier.cpp               # 9-tier posture engine + CycloneDX 1.6 CBOM builder
-│       └── server.cpp                   # cpp-httplib v0.70.0 /healthz & /v1/verify-batch handlers + Cloud Logging JSON
+│       └── server.cpp                   # Persistent BatchThreadPool + cpp-httplib /healthz & /v1/verify-batch
 │
 ├── tests/                               # GoogleTest v1.15.2 test suite (ctest)
-│   ├── test_tls_parser.cpp              # Fragmented OOO ClientHello reassembly, HRR/downgrade sentinels, offline PCAP read
+│   ├── test_tls_parser.cpp              # Wraparound OOO reassembly, DLT_LINUX_SLL2, HRR/downgrade, DER CN/OID
 │   ├── test_oqs_verifier.cpp            # Real liboqs ML-KEM-768 & ML-DSA-87 vectors, modulus rejection, 16-thread stress
-│   ├── test_classifier.cpp              # CNSA 2.0, hybrid, draft, and downgrade posture verification
-│   └── test_batcher.cpp                 # Gzip round-trip, outage SQLite spooling, and FIFO replay verification
+│   ├── test_classifier.cpp              # CNSA 2.0, hybrid, draft, downgrade, and CycloneDX CBOM checks
+│   ├── test_batcher.cpp                 # Gzip round-trip, outage SQLite spooling, and FIFO replay verification
+│   └── test_e2e_loopback.cpp            # Live CurlTransportClient <-> WorkerServer gzip & Bearer 401 integration test
 │
 ├── tools/
 │   ├── pcap_gen.py                      # Deterministic synthetic multi-flow PCAP generator for CI & Wireshark checks
@@ -524,7 +526,7 @@ flowchart TD
 
 Hardening limits enforced in source:
 - `kMaxKeyShareBytes = 8192`, `kMaxTlsHandshakeBytes = 65536`, `kMaxBatchDecompressedBytes = 16 MiB`.
-- `TcpReassembler` defaults: `max_flows = 8192`, `flow_ttl_us = 30s` (prevents state-table exhaustion under SYN floods).
+- `TcpReassembler` defaults: `max_flows = 10000`, `flow_ttl_us = 15s`, zero-alloc POD `FlowTuple` keys, wraparound-safe OOO buffering (`64` slots/dir).
 - Strict compiler warnings on every target: `-Wall -Wextra -Wpedantic -Werror` (GCC/Clang) or `/W4 /WX` (MSVC).
 
 </details>
@@ -549,10 +551,11 @@ Every push/PR to `main` (plus weekly Monday regression runs) executes two automa
 
 | Test File | Verified Scenarios |
 | :--- | :--- |
-| [`test_tls_parser.cpp`](tests/test_tls_parser.cpp) | Fragmented out-of-order `X25519MLKEM768` `ClientHello` TCP reassembly, `HelloRetryRequest` PQC drop + RFC 8446 `DOWNGRD` detection, offline `.pcap` file ingestion. |
+| [`test_tls_parser.cpp`](tests/test_tls_parser.cpp) | Fragmented OOO `ClientHello`, 32-bit TCP sequence wraparound, `DLT_LINUX_SLL2` (`276`), HRR/downgrade sentinels, X.690 `2.x` OIDs & Subject CN, offline `.pcap` read. |
 | [`test_oqs_verifier.cpp`](tests/test_oqs_verifier.cpp) | Real `liboqs` ML-KEM-768 & ML-DSA-87 vectors, FIPS 203 modulus `>= 3329` rejection, corrupted signature rejection, 16-thread concurrent `OqsVerifier` safety. |
-| [`test_classifier.cpp`](tests/test_classifier.cpp) | `CNSA_2_0_COMPLIANT`, `HYBRID_PQC_READY`, `DRAFT_PQC_DEPRECATED`, and `DOWNGRADE_DETECTED` posture logic. |
+| [`test_classifier.cpp`](tests/test_classifier.cpp) | `CNSA_2_0_COMPLIANT`, `HYBRID_PQC_READY`, `DRAFT_PQC_DEPRECATED`, `DOWNGRADE_DETECTED`, and CycloneDX CBOM sig-level/UUIDv4 validation. |
 | [`test_batcher.cpp`](tests/test_batcher.cpp) | Zlib batch compression, outage persistence into SQLite spool, and automatic FIFO replay upon recovery. |
+| [`test_e2e_loopback.cpp`](tests/test_e2e_loopback.cpp) | Live loopback `CurlTransportClient` <-> `WorkerServer` `gzip` HTTP round-trip, `BatchThreadPool` dispatch, and `401` Bearer rejection spooling. |
 
 ### Google Cloud Run Gen2 Deployment ([`cloudbuild.yaml`](cloudbuild.yaml) & [`infra/deploy_cloud_run.ps1`](infra/deploy_cloud_run.ps1))
 

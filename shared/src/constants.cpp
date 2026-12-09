@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdio>
+#include <random>
 
 namespace pqc {
 namespace {
@@ -113,6 +114,16 @@ std::optional<SigAlgSpec> lookup_sig_oid(std::string_view oid) {
     return std::nullopt;
 }
 
+std::optional<SigAlgSpec> lookup_sig_by_oqs_alg(std::string_view oqs_alg) {
+    if (oqs_alg.empty()) return std::nullopt;
+    for (const auto& spec : kSigAlgs) {
+        if (spec.oqs_alg == oqs_alg) {
+            return spec;
+        }
+    }
+    return std::nullopt;
+}
+
 std::string cipher_suite_label(uint16_t cipher_id) {
     switch (cipher_id) {
         case 0x1301: return "TLS_AES_128_GCM_SHA256";
@@ -202,6 +213,32 @@ std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded) {
         if (encoded[i + 3] != '=') out.push_back(static_cast<uint8_t>(n & 0xFF));
     }
     return out;
+}
+
+std::string make_rfc4122_uuid_v4() {
+    thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd()};
+        return std::mt19937_64(seq);
+    }());
+
+    const uint64_t hi = rng();
+    const uint64_t lo = rng();
+    std::array<uint8_t, 16> bytes{};
+    for (size_t i = 0; i < 8; ++i) {
+        bytes[i] = static_cast<uint8_t>((hi >> (56u - i * 8u)) & 0xFFu);
+        bytes[8 + i] = static_cast<uint8_t>((lo >> (56u - i * 8u)) & 0xFFu);
+    }
+    bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0Fu) | 0x40u);  // Version 4
+    bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3Fu) | 0x80u);  // Variant 1 (RFC 4122)
+
+    char out[37];
+    std::snprintf(
+        out, sizeof(out),
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    return std::string(out);
 }
 
 }  // namespace pqc

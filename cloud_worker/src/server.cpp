@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <future>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -25,14 +28,99 @@ bool constant_time_equal(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
+// Persistent pool keeps thread-local OQS_KEM/OQS_SIG caches warm across batches.
+class BatchThreadPool {
+public:
+    explicit BatchThreadPool(size_t num_threads) {
+        const size_t n = std::max<size_t>(2, num_threads);
+        workers_.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            workers_.emplace_back([this] { worker_main(); });
+        }
+    }
+
+    ~BatchThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t count, Fn&& fn) {
+        if (count == 0) return;
+        const size_t runners = std::min(count, workers_.size());
+        if (runners <= 1 || count <= 2) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+
+        size_t pending = runners;
+        std::atomic<size_t> next_idx{0};
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t r = 0; r < runners; ++r) {
+                tasks_.emplace_back([&]() {
+                    while (true) {
+                        const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        fn(idx);
+                    }
+                    std::lock_guard<std::mutex> dlk(done_mu);
+                    if (--pending == 0) {
+                        done_cv.notify_one();
+                    }
+                });
+            }
+        }
+        cv_.notify_all();
+
+        std::unique_lock<std::mutex> dlk(done_mu);
+        done_cv.wait(dlk, [&] { return pending == 0; });
+    }
+
+private:
+    void worker_main() {
+        while (true) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !tasks_.empty(); });
+                if (stop_ && tasks_.empty()) return;
+                task = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> tasks_;
+    bool stop_{false};
+    std::vector<std::thread> workers_;
+};
+
 }  // namespace
 
 struct WorkerServer::Impl {
+    explicit Impl(int threads) : pool(static_cast<size_t>(std::max(2, threads))) {}
     httplib::Server svr;
+    BatchThreadPool pool;
+    bool routes_configured{false};
 };
 
 WorkerServer::WorkerServer(WorkerConfig cfg, std::shared_ptr<OqsVerifier> verifier)
-    : cfg_(std::move(cfg)), verifier_(std::move(verifier)), impl_(std::make_unique<Impl>()) {}
+    : cfg_(std::move(cfg)),
+      verifier_(std::move(verifier)),
+      impl_(std::make_unique<Impl>(cfg_.threads)) {}
 
 WorkerServer::~WorkerServer() {
     stop();
@@ -49,30 +137,16 @@ BatchResponse WorkerServer::process_batch(const BatchRequest& req) const {
     const size_t n = req.artifacts.size();
     resp.verdicts.resize(n);
 
-    const size_t workers = std::min<size_t>(
-        std::max<size_t>(1, static_cast<size_t>(cfg_.threads)),
-        std::max<size_t>(1, n));
-
-    if (n <= 1 || workers == 1) {
+    if (cfg_.threads <= 1 || n <= 2) {
         for (size_t i = 0; i < n; ++i) {
             auto oqs_val = verifier_->verify_artifact(req.artifacts[i]);
             resp.verdicts[i] = classify_handshake(req.artifacts[i], oqs_val);
         }
     } else {
-        std::atomic<size_t> next_idx{0};
-        std::vector<std::future<void>> futs;
-        futs.reserve(workers);
-        for (size_t w = 0; w < workers; ++w) {
-            futs.push_back(std::async(std::launch::async, [&]() {
-                while (true) {
-                    const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= n) break;
-                    auto oqs_val = verifier_->verify_artifact(req.artifacts[idx]);
-                    resp.verdicts[idx] = classify_handshake(req.artifacts[idx], oqs_val);
-                }
-            }));
-        }
-        for (auto& f : futs) f.get();
+        impl_->pool.parallel_for(n, [&](size_t idx) {
+            auto oqs_val = verifier_->verify_artifact(req.artifacts[idx]);
+            resp.verdicts[idx] = classify_handshake(req.artifacts[idx], oqs_val);
+        });
     }
 
     resp.cyclonedx_cbom = build_cyclonedx_cbom(req.batch_id, resp.verdicts);
@@ -82,8 +156,10 @@ BatchResponse WorkerServer::process_batch(const BatchRequest& req) const {
     return resp;
 }
 
-bool WorkerServer::start_blocking() {
+void WorkerServer::configure_routes() {
     auto& svr = impl_->svr;
+    if (impl_->routes_configured) return;
+    impl_->routes_configured = true;
     svr.set_payload_max_length(kMaxBatchDecompressedBytes);
 
     svr.Get("/healthz", [this](const httplib::Request&, httplib::Response& res) {
@@ -110,6 +186,8 @@ bool WorkerServer::start_blocking() {
 
         std::string json_body = req.body;
         const std::string enc = req.get_header_value("Content-Encoding");
+        // cpp-httplib inflates Content-Encoding: gzip upstream when CPPHTTPLIB_ZLIB_SUPPORT is enabled;
+        // guard on gzip magic bytes so already-inflated bodies are not gunzipped twice.
         const bool looks_gzip =
             req.body.size() >= 2 &&
             static_cast<uint8_t>(req.body[0]) == 0x1Fu &&
@@ -139,7 +217,6 @@ bool WorkerServer::start_blocking() {
 
         BatchResponse resp = process_batch(batch_req);
 
-        // Emit structured Cloud Logging line per batch
         nlohmann::json log_line = {
             {"severity", "INFO"},
             {"event", "pqc_batch_verified"},
@@ -153,8 +230,24 @@ bool WorkerServer::start_blocking() {
 
         res.set_content(nlohmann::json(resp).dump(), "application/json");
     });
+}
 
-    return svr.listen(cfg_.host, cfg_.port);
+bool WorkerServer::start_blocking() {
+    configure_routes();
+    return impl_->svr.listen(cfg_.host, cfg_.port);
+}
+
+int WorkerServer::bind_any_port() {
+    configure_routes();
+    return impl_->svr.bind_to_any_port(cfg_.host);
+}
+
+bool WorkerServer::listen_after_bind() {
+    return impl_->svr.listen_after_bind();
+}
+
+void WorkerServer::wait_until_ready() const {
+    impl_->svr.wait_until_ready();
 }
 
 void WorkerServer::stop() {

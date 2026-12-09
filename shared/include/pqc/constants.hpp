@@ -95,10 +95,12 @@ std::optional<NamedGroupSpec> lookup_named_group(uint16_t group_id);
 std::string named_group_label(uint16_t group_id);
 std::optional<SigAlgSpec> lookup_sig_scheme(uint16_t scheme_id);
 std::optional<SigAlgSpec> lookup_sig_oid(std::string_view oid);
+std::optional<SigAlgSpec> lookup_sig_by_oqs_alg(std::string_view oqs_alg);
 std::string cipher_suite_label(uint16_t cipher_id);
 std::string tls_version_label(uint16_t version);
 
 std::string base64_encode(std::span<const uint8_t> data);
 std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded);
+std::string make_rfc4122_uuid_v4();
 
 }  // namespace pqc

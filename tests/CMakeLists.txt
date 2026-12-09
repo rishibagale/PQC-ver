@@ -29,6 +29,12 @@ if(PQC_BUILD_WORKER)
     )
 endif()
 
+if(PQC_BUILD_EDGE AND PQC_BUILD_WORKER)
+    list(APPEND PQC_TEST_SOURCES
+        test_e2e_loopback.cpp
+    )
+endif()
+
 add_executable(pqc_tests ${PQC_TEST_SOURCES})
 
 target_link_libraries(pqc_tests

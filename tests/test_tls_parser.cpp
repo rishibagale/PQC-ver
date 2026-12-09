@@ -204,6 +204,33 @@ std::vector<uint8_t> make_eth_ipv4_tcp(uint32_t src_ip, uint16_t src_port,
     return pkt;
 }
 
+std::vector<uint8_t> der_tlv(uint8_t tag, const std::vector<uint8_t>& val) {
+    std::vector<uint8_t> out{tag};
+    if (val.size() < 0x80u) {
+        out.push_back(static_cast<uint8_t>(val.size()));
+    } else {
+        std::vector<uint8_t> len_bytes;
+        size_t n = val.size();
+        while (n > 0) {
+            len_bytes.push_back(static_cast<uint8_t>(n & 0xFFu));
+            n >>= 8;
+        }
+        std::reverse(len_bytes.begin(), len_bytes.end());
+        out.push_back(static_cast<uint8_t>(0x80u | len_bytes.size()));
+        out.insert(out.end(), len_bytes.begin(), len_bytes.end());
+    }
+    out.insert(out.end(), val.begin(), val.end());
+    return out;
+}
+
+std::vector<uint8_t> concat_vecs(std::initializer_list<std::vector<uint8_t>> parts) {
+    std::vector<uint8_t> out;
+    for (const auto& p : parts) {
+        out.insert(out.end(), p.begin(), p.end());
+    }
+    return out;
+}
+
 }  // namespace
 
 TEST(TlsParserTest, ReassemblesFragmentedOutOfOrderX25519Mlkem768ClientHello) {
@@ -309,4 +336,110 @@ TEST(TlsParserTest, ReadsOfflinePcapFile) {
         tmp_pcap, [&](const pqc::edge::PacketView&) { ++seen; }, err));
     EXPECT_EQ(seen, 1u);
     std::remove(tmp_pcap.c_str());
+}
+
+TEST(TlsParserTest, HandlesTcpSequenceWraparoundOutOfOrder) {
+    auto ch = build_client_hello_record("wrap.example.com", 0x11EC, 1216);
+    auto sh = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes256GcmSha384, 0x11EC, 1120);
+
+    std::vector<pqc::HandshakeArtifact> artifacts;
+    pqc::edge::TcpReassembler reasm([&](pqc::HandshakeArtifact&& art) {
+        artifacts.push_back(std::move(art));
+    });
+
+    const uint32_t cli_ip = 0x0A000008;
+    const uint32_t srv_ip = 0x5DB8D822;
+    const uint32_t seq_base = 0xFFFFFFE0u;  // Forces 32-bit wrap across segment 0 -> segment 1
+    const size_t split1 = 500;
+    const size_t split2 = 1000;
+
+    auto seg0 = make_eth_ipv4_tcp(cli_ip, 52001, srv_ip, 8443, seq_base, 0x18,
+                                  {ch.begin(), ch.begin() + static_cast<ptrdiff_t>(split1)});
+    auto seg1 = make_eth_ipv4_tcp(cli_ip, 52001, srv_ip, 8443,
+                                  static_cast<uint32_t>(seq_base + split1), 0x18,
+                                  {ch.begin() + static_cast<ptrdiff_t>(split1), ch.begin() + static_cast<ptrdiff_t>(split2)});
+    auto seg2 = make_eth_ipv4_tcp(cli_ip, 52001, srv_ip, 8443,
+                                  static_cast<uint32_t>(seq_base + split2), 0x18,
+                                  {ch.begin() + static_cast<ptrdiff_t>(split2), ch.end()});
+    auto sh_pkt = make_eth_ipv4_tcp(srv_ip, 8443, cli_ip, 52001, 0xFFFFFFF0u, 0x18, sh);
+
+    reasm.ingest_packet({1000, 1, seg0});
+    reasm.ingest_packet({2000, 1, seg2});  // Across 0xFFFFFFFF wrap boundary
+    reasm.ingest_packet({3000, 1, seg1});
+    reasm.ingest_packet({4000, 1, sh_pkt});
+
+    ASSERT_EQ(artifacts.size(), 1u);
+    EXPECT_EQ(artifacts[0].client_hello.sni, "wrap.example.com");
+    EXPECT_EQ(artifacts[0].dst_port, 8443);
+    ASSERT_TRUE(artifacts[0].server_hello.has_value());
+    EXPECT_EQ(*artifacts[0].server_hello->selected_group, 0x11ECu);
+}
+
+TEST(TlsParserTest, DecodesLinuxSll2AndMidStreamNon443Initiator) {
+    auto ch = build_client_hello_record("sll2.example.net", 0x11EC, 1216);
+    auto sh = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes128GcmSha256, 0x11EC, 1120);
+
+    std::vector<pqc::HandshakeArtifact> artifacts;
+    pqc::edge::TcpReassembler reasm([&](pqc::HandshakeArtifact&& art) {
+        artifacts.push_back(std::move(art));
+    });
+
+    auto wrap_sll2 = [](const std::vector<uint8_t>& eth_frame) {
+        std::vector<uint8_t> out(20, 0x00);
+        out[0] = 0x08;  // DLT_LINUX_SLL2 EtherType IPv4 at bytes [0..1]
+        out[1] = 0x00;
+        out.insert(out.end(), eth_frame.begin() + 14, eth_frame.end());
+        return out;
+    };
+
+    const uint32_t cli_ip = 0xC0A8010A;
+    const uint32_t srv_ip = 0x01010102;
+    auto sll2_ch = wrap_sll2(make_eth_ipv4_tcp(cli_ip, 45678, srv_ip, 9443, 100, 0x18, ch));
+    auto sll2_sh = wrap_sll2(make_eth_ipv4_tcp(srv_ip, 9443, cli_ip, 45678, 200, 0x18, sh));
+
+    // Deliver ServerHello on port 9443 before ClientHello to confirm handshake-type initiator detection
+    reasm.ingest_packet({5000, 276, sll2_sh});
+    reasm.ingest_packet({6000, 276, sll2_ch});
+
+    ASSERT_EQ(artifacts.size(), 1u);
+    EXPECT_EQ(artifacts[0].src_port, 45678);
+    EXPECT_EQ(artifacts[0].dst_port, 9443);
+    EXPECT_EQ(artifacts[0].client_hello.sni, "sll2.example.net");
+}
+
+TEST(TlsParserTest, ExtractsDerSubjectCommonNameAndHighArc2Oids) {
+    // 2.16.840.1.101.3.4.3.19 (ML-DSA-87)
+    const std::vector<uint8_t> mldsa87_oid{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13};
+    // 2.48.1 -> X.690 first_sub = 40*2 + 48 = 128 (0x81, 0x00), then 0x01
+    const std::vector<uint8_t> high_arc_oid{0x81, 0x00, 0x01};
+    // 2.5.4.3 (CommonName)
+    const std::vector<uint8_t> cn_oid{0x55, 0x04, 0x03};
+
+    auto cn_attr = der_tlv(0x30, concat_vecs({der_tlv(0x06, cn_oid), der_tlv(0x0C, {'p','q','c','.','i','n','t','e','r','n','a','l'})}));
+    auto subject_seq = der_tlv(0x30, der_tlv(0x31, cn_attr));
+    auto spki = der_tlv(0x30, concat_vecs({
+        der_tlv(0x30, der_tlv(0x06, high_arc_oid)),
+        der_tlv(0x03, {0x00, 0xAA, 0xBB, 0xCC}),
+    }));
+
+    auto tbs = der_tlv(0x30, concat_vecs({
+        der_tlv(0xA0, der_tlv(0x02, {0x02})),
+        der_tlv(0x02, {0x01}),
+        der_tlv(0x30, der_tlv(0x06, mldsa87_oid)),
+        subject_seq,
+        der_tlv(0x30, {}),
+        subject_seq,
+        spki,
+    }));
+    auto cert = der_tlv(0x30, concat_vecs({
+        tbs,
+        der_tlv(0x30, der_tlv(0x06, mldsa87_oid)),
+        der_tlv(0x03, {0x00, 0x11, 0x22, 0x33}),
+    }));
+
+    auto parsed = pqc::edge::parse_der_certificate_chain({cert}, "TLS12_CLEARTEXT");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->subject_cn, "pqc.internal");
+    EXPECT_EQ(parsed->leaf_sig_oid, "2.16.840.1.101.3.4.3.19");
+    EXPECT_EQ(parsed->leaf_spki_oid, "2.48.1");
 }

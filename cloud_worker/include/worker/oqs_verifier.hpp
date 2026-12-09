@@ -25,7 +25,7 @@ public:
     std::vector<std::string> enabled_kems() const;
     std::vector<std::string> enabled_sigs() const;
 
-    // Thread-safe verification: creates isolated OQS_KEM / OQS_SIG handles per invocation.
+    // Thread-safe verification using per-thread cached OQS_KEM / OQS_SIG handles.
     OqsValidationResult verify_artifact(const HandshakeArtifact& artifact) const;
 
     // Runs OQS_KEM_encaps on an extracted ML-KEM encapsulation key (ek).

@@ -2,12 +2,27 @@
 #include "worker/server.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <thread>
 
+namespace {
+
+volatile std::sig_atomic_t g_shutdown_signal = 0;
+
+void on_shutdown_signal(int) {
+    g_shutdown_signal = 1;
+}
+
+}  // namespace
+
 int main() {
+    std::signal(SIGINT, on_shutdown_signal);
+    std::signal(SIGTERM, on_shutdown_signal);
+
     pqc::worker::WorkerConfig cfg;
     cfg.host = "0.0.0.0";
     if (const char* port_env = std::getenv("PORT")) {
@@ -27,7 +42,20 @@ int main() {
               << " threads=" << cfg.threads << "\n";
 
     pqc::worker::WorkerServer server(cfg, verifier);
+    std::jthread signal_watcher([&](std::stop_token st) {
+        while (!st.stop_requested()) {
+            if (g_shutdown_signal != 0) {
+                server.stop();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+
     if (!server.start_blocking()) {
+        if (g_shutdown_signal != 0) {
+            return 0;
+        }
         std::cerr << "Failed to bind HTTP server on port " << cfg.port << "\n";
         return 1;
     }

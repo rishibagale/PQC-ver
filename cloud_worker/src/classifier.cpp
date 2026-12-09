@@ -229,7 +229,11 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
 
         if (!v.oqs_validation.sig_alg.empty()) {
             const std::string sig_ref = "crypto-sig-" + v.oqs_validation.sig_alg;
-            ensure_algo(sig_ref, v.oqs_validation.sig_alg, "signature", v.oqs_validation.sig_alg, 5, "");
+            const auto sig_spec = lookup_sig_by_oqs_alg(v.oqs_validation.sig_alg);
+            const int sig_level = sig_spec ? sig_spec->nist_quantum_level : 0;
+            const std::string sig_oid = sig_spec ? std::string(sig_spec->oid) : std::string{};
+            ensure_algo(sig_ref, v.oqs_validation.sig_alg, "signature", v.oqs_validation.sig_alg,
+                        sig_level, sig_oid);
             flow_deps.push_back(sig_ref);
         }
 
@@ -264,11 +268,12 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
         });
     }
 
+    (void)batch_id;
     return nlohmann::json{
         {"$schema", "http://cyclonedx.org/schema/bom-1.6.schema.json"},
         {"bomFormat", "CycloneDX"},
         {"specVersion", "1.6"},
-        {"serialNumber", "urn:uuid:pqc-batch-" + batch_id},
+        {"serialNumber", "urn:uuid:" + make_rfc4122_uuid_v4()},
         {"version", 1},
         {"metadata", {
             {"timestamp", utc_now_iso()},

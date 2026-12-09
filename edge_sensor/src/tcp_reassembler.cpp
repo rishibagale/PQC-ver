@@ -1,36 +1,25 @@
 #include "edge/tcp_reassembler.hpp"
 #include "edge/tls_parser.hpp"
 #include "pqc/constants.hpp"
+#include "pqc/wire_cursor.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <limits>
+#include <tuple>
 
 namespace pqc::edge {
 namespace {
 
-uint16_t read_be16(const uint8_t* p) {
-    return static_cast<uint16_t>((uint16_t(p[0]) << 8) | p[1]);
-}
+constexpr size_t kMaxOooSegmentsPerDir = 64;
 
-uint32_t read_be32(const uint8_t* p) {
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
-           (uint32_t(p[2]) << 8) | uint32_t(p[3]);
-}
-
-std::string format_ipv4(const uint8_t* p) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", p[0], p[1], p[2], p[3]);
-    return std::string(buf);
-}
-
-std::string format_ipv6(const uint8_t* p) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf),
-                  "%x:%x:%x:%x:%x:%x:%x:%x",
-                  read_be16(p), read_be16(p + 2), read_be16(p + 4), read_be16(p + 6),
-                  read_be16(p + 8), read_be16(p + 10), read_be16(p + 12), read_be16(p + 14));
-    return std::string(buf);
+uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
 }
 
 std::string format_utc_timestamp(uint64_t ts_us) {
@@ -50,23 +39,101 @@ std::string format_utc_timestamp(uint64_t ts_us) {
 }
 
 bool group_is_pqc_or_hybrid(uint16_t group_id) {
-    auto spec = lookup_named_group(group_id);
-    if (!spec.has_value()) return false;
-    return spec->category == NamedGroupCategory::Hybrid ||
-           spec->category == NamedGroupCategory::PostQuantum;
-}
-
-bool client_offered_pqc(const ClientHelloMeta& ch) {
-    for (uint16_t g : ch.supported_groups) {
-        if (group_is_pqc_or_hybrid(g)) return true;
-    }
-    for (const auto& ks : ch.key_shares) {
-        if (group_is_pqc_or_hybrid(ks.group_id)) return true;
+    if (auto spec = lookup_named_group(group_id)) {
+        return spec->category == NamedGroupCategory::Hybrid ||
+               spec->category == NamedGroupCategory::PostQuantum;
     }
     return false;
 }
 
+bool client_offered_pqc(const ClientHelloMeta& ch) {
+    return std::any_of(ch.supported_groups.begin(), ch.supported_groups.end(), group_is_pqc_or_hybrid) ||
+           std::any_of(ch.key_shares.begin(), ch.key_shares.end(),
+                       [](const KeyShareEntry& ks) { return group_is_pqc_or_hybrid(ks.group_id); });
+}
+
+void release_flow_buffers(FlowContext& flow) {
+    std::vector<uint8_t>().swap(flow.c2s.stream_bytes);
+    std::vector<TcpSegmentSlot>().swap(flow.c2s.ooo_segments);
+    flow.c2s.buffered_ooo_bytes = 0;
+
+    std::vector<uint8_t>().swap(flow.s2c.stream_bytes);
+    std::vector<TcpSegmentSlot>().swap(flow.s2c.ooo_segments);
+    flow.s2c.buffered_ooo_bytes = 0;
+
+    flow.client_hello.reset();
+    flow.server_hello.reset();
+    flow.certificate.reset();
+}
+
+bool src_is_tls_initiator(uint16_t src_port, uint16_t dst_port,
+                          uint8_t tcp_flags, std::span<const uint8_t> payload) {
+    const bool syn = (tcp_flags & 0x02u) != 0;
+    const bool ack = (tcp_flags & 0x10u) != 0;
+    if (syn && !ack) return true;
+    if (syn && ack) return false;
+
+    if (payload.size() >= 6 && payload[0] == kTlsContentHandshake) {
+        const uint8_t hs_type = payload[5];
+        if (hs_type == kTlsHandshakeClientHello) return true;
+        if (hs_type == kTlsHandshakeServerHello || hs_type == kTlsHandshakeCertificate) return false;
+    }
+
+    if (dst_port == 443 && src_port != 443) return true;
+    if (src_port == 443 && dst_port != 443) return false;
+    return true;
+}
+
+bool unwrap_link_layer(uint32_t link_type, WireCursor& cur, uint16_t& ethertype_out) {
+    if (link_type == 1) {  // DLT_EN10MB
+        if (!cur.skip(12)) return false;
+        auto et = cur.be16();
+        if (!et) return false;
+        ethertype_out = *et;
+    } else if (link_type == 113) {  // DLT_LINUX_SLL (16B)
+        if (!cur.skip(14)) return false;
+        auto et = cur.be16();
+        if (!et) return false;
+        ethertype_out = *et;
+    } else if (link_type == 276) {  // DLT_LINUX_SLL2 (20B: protocol at [0..1])
+        auto et = cur.be16();
+        if (!et || !cur.skip(18)) return false;
+        ethertype_out = *et;
+    } else if (link_type == 101 || link_type == 12) {  // DLT_RAW
+        if (cur.empty()) return false;
+        const uint8_t ver = (cur.tail()[0] >> 4) & 0x0Fu;
+        ethertype_out = (ver == 6) ? 0x86DDu : 0x0800u;
+        return true;
+    } else {
+        return false;
+    }
+
+    for (int hops = 0; hops < 2 && (ethertype_out == 0x8100u || ethertype_out == 0x88A8u); ++hops) {
+        if (!cur.skip(2)) return false;
+        auto inner = cur.be16();
+        if (!inner) return false;
+        ethertype_out = *inner;
+    }
+    return true;
+}
+
 }  // namespace
+
+size_t FlowTupleHash::operator()(const FlowTuple& k) const noexcept {
+    uint64_t h = splitmix64(static_cast<uint64_t>(k.af) |
+                            (static_cast<uint64_t>(k.port_lo) << 8) |
+                            (static_cast<uint64_t>(k.port_hi) << 24));
+    const size_t words = (k.af == 6) ? 2u : 1u;
+    for (size_t w = 0; w < words; ++w) {
+        uint64_t a = 0;
+        uint64_t b = 0;
+        std::memcpy(&a, k.ip_lo.data() + w * 8, 8);
+        std::memcpy(&b, k.ip_hi.data() + w * 8, 8);
+        h ^= splitmix64(a + 0x517cc1b727220a95ULL * (w + 1));
+        h = splitmix64(h ^ b);
+    }
+    return static_cast<size_t>(h);
+}
 
 TcpReassembler::TcpReassembler(ArtifactCallback on_artifact,
                                size_t max_flows,
@@ -75,132 +142,143 @@ TcpReassembler::TcpReassembler(ArtifactCallback on_artifact,
       max_flows_(max_flows),
       flow_ttl_us_(flow_ttl_us) {}
 
-std::string TcpReassembler::make_canonical_key(std::string_view ip_a, uint16_t port_a,
-                                               std::string_view ip_b, uint16_t port_b,
-                                               bool& a_is_first) {
-    if (ip_a < ip_b || (ip_a == ip_b && port_a <= port_b)) {
-        a_is_first = true;
-        return std::string(ip_a) + ":" + std::to_string(port_a) + "<->" +
-               std::string(ip_b) + ":" + std::to_string(port_b);
+FlowTuple TcpReassembler::make_canonical_tuple(const ParsedEndpoint& a, const ParsedEndpoint& b) {
+    FlowTuple t;
+    t.af = a.af;
+    const bool a_first = std::tie(a.ip, a.port) <= std::tie(b.ip, b.port);
+    const auto& lo = a_first ? a : b;
+    const auto& hi = a_first ? b : a;
+    t.ip_lo = lo.ip;
+    t.port_lo = lo.port;
+    t.ip_hi = hi.ip;
+    t.port_hi = hi.port;
+    return t;
+}
+
+std::string TcpReassembler::format_ip(uint8_t af, const std::array<uint8_t, 16>& p) {
+    char buf[64];
+    if (af == 4) {
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", p[0], p[1], p[2], p[3]);
+    } else {
+        auto w = [&](size_t idx) -> unsigned {
+            return (static_cast<unsigned>(p[idx]) << 8) | p[idx + 1];
+        };
+        std::snprintf(buf, sizeof(buf), "%x:%x:%x:%x:%x:%x:%x:%x",
+                      w(0), w(2), w(4), w(6), w(8), w(10), w(12), w(14));
     }
-    a_is_first = false;
-    return std::string(ip_b) + ":" + std::to_string(port_b) + "<->" +
-           std::string(ip_a) + ":" + std::to_string(port_a);
+    return std::string(buf);
 }
 
 void TcpReassembler::ingest_packet(const PacketView& pkt) {
-    auto s = pkt.frame;
-    size_t l3_offset = 0;
+    WireCursor frame_cur(pkt.frame);
     uint16_t ethertype = 0;
+    if (!unwrap_link_layer(pkt.link_type, frame_cur, ethertype)) return;
 
-    if (pkt.link_type == 1) {  // DLT_EN10MB
-        if (s.size() < 14) return;
-        ethertype = read_be16(s.data() + 12);
-        l3_offset = 14;
-        for (int vlan_hops = 0; vlan_hops < 2 && (ethertype == 0x8100 || ethertype == 0x88A8); ++vlan_hops) {
-            if (l3_offset + 4 > s.size()) return;
-            ethertype = read_be16(s.data() + l3_offset + 2);
-            l3_offset += 4;
-        }
-    } else if (pkt.link_type == 113) {  // DLT_LINUX_SLL
-        if (s.size() < 16) return;
-        ethertype = read_be16(s.data() + 14);
-        l3_offset = 16;
-    } else if (pkt.link_type == 101 || pkt.link_type == 12) {  // DLT_RAW
-        if (s.empty()) return;
-        const uint8_t ver = (s[0] >> 4) & 0x0Fu;
-        ethertype = (ver == 6) ? 0x86DD : 0x0800;
-        l3_offset = 0;
-    } else {
-        return;
-    }
+    const auto ip_span = frame_cur.tail();
 
-    std::string src_ip;
-    std::string dst_ip;
-    size_t l4_offset = 0;
-    size_t ip_end = s.size();
+    ParsedEndpoint src{};
+    ParsedEndpoint dst{};
+    std::span<const uint8_t> tcp_packet;
 
-    if (ethertype == 0x0800) {  // IPv4
-        if (l3_offset + 20 > s.size()) return;
-        const uint8_t* ip = s.data() + l3_offset;
-        if (((ip[0] >> 4) & 0x0Fu) != 4) return;
-        const size_t ihl = static_cast<size_t>(ip[0] & 0x0Fu) * 4u;
-        const uint16_t total_len = read_be16(ip + 2);
-        if (ihl < 20 || total_len < ihl || l3_offset + total_len > s.size()) return;
-        if (ip[9] != 6) return;  // Not TCP
-        src_ip = format_ipv4(ip + 12);
-        dst_ip = format_ipv4(ip + 16);
-        l4_offset = l3_offset + ihl;
-        ip_end = l3_offset + total_len;
-    } else if (ethertype == 0x86DD) {  // IPv6
-        if (l3_offset + 40 > s.size()) return;
-        const uint8_t* ip6 = s.data() + l3_offset;
-        if (((ip6[0] >> 4) & 0x0Fu) != 6) return;
-        const uint16_t payload_len = read_be16(ip6 + 4);
-        if (l3_offset + 40 + payload_len > s.size()) return;
-        src_ip = format_ipv6(ip6 + 8);
-        dst_ip = format_ipv6(ip6 + 24);
-        ip_end = l3_offset + 40 + payload_len;
-        uint8_t next_hdr = ip6[6];
-        l4_offset = l3_offset + 40;
+    if (ethertype == 0x0800u) {
+        if (ip_span.size() < 20) return;
+        const uint8_t v_ihl = ip_span[0];
+        if (((v_ihl >> 4) & 0x0Fu) != 4) return;
+        const size_t ihl = static_cast<size_t>(v_ihl & 0x0Fu) * 4u;
+        const uint16_t total_len = static_cast<uint16_t>((uint16_t(ip_span[2]) << 8) | ip_span[3]);
+        if (ihl < 20 || total_len < ihl || total_len > ip_span.size()) return;
+        if (ip_span[9] != 6) return;
+
+        src.af = dst.af = 4;
+        std::memcpy(src.ip.data(), ip_span.data() + 12, 4);
+        std::memcpy(dst.ip.data(), ip_span.data() + 16, 4);
+        tcp_packet = ip_span.subspan(ihl, total_len - ihl);
+    } else if (ethertype == 0x86DDu) {
+        if (ip_span.size() < 40) return;
+        if (((ip_span[0] >> 4) & 0x0Fu) != 6) return;
+        const uint16_t payload_len = static_cast<uint16_t>((uint16_t(ip_span[4]) << 8) | ip_span[5]);
+        if (40u + payload_len > ip_span.size()) return;
+
+        src.af = dst.af = 6;
+        std::memcpy(src.ip.data(), ip_span.data() + 8, 16);
+        std::memcpy(dst.ip.data(), ip_span.data() + 24, 16);
+
+        uint8_t next_hdr = ip_span[6];
+        size_t off = 40;
+        const size_t ip_end = 40u + payload_len;
         for (int ext = 0; ext < 4 && (next_hdr == 0 || next_hdr == 43 || next_hdr == 60); ++ext) {
-            if (l4_offset + 2 > ip_end) return;
-            next_hdr = s[l4_offset];
-            const size_t ext_len = (static_cast<size_t>(s[l4_offset + 1]) + 1u) * 8u;
-            if (l4_offset + ext_len > ip_end) return;
-            l4_offset += ext_len;
+            if (off + 2 > ip_end) return;
+            next_hdr = ip_span[off];
+            const size_t ext_len = (static_cast<size_t>(ip_span[off + 1]) + 1u) * 8u;
+            if (off + ext_len > ip_end) return;
+            off += ext_len;
         }
         if (next_hdr != 6) return;
+        tcp_packet = ip_span.subspan(off, ip_end - off);
     } else {
         return;
     }
 
-    if (l4_offset + 20 > ip_end) return;
-    const uint8_t* tcp = s.data() + l4_offset;
-    const uint16_t src_port = read_be16(tcp);
-    const uint16_t dst_port = read_be16(tcp + 2);
-    const uint32_t seq = read_be32(tcp + 4);
-    const size_t data_off = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4u;
-    const uint8_t tcp_flags = tcp[13];
-    if (data_off < 20 || l4_offset + data_off > ip_end) return;
+    WireCursor l4_cur(tcp_packet);
+    auto sp = l4_cur.be16();
+    auto dp = l4_cur.be16();
+    auto seq = l4_cur.be32();
+    if (!sp || !dp || !seq || !l4_cur.skip(4)) return;
+    auto doff_byte = l4_cur.u8();
+    auto flags_byte = l4_cur.u8();
+    if (!doff_byte || !flags_byte) return;
 
-    auto payload = s.subspan(l4_offset + data_off, ip_end - (l4_offset + data_off));
-    process_tcp_segment(src_ip, src_port, dst_ip, dst_port, seq, tcp_flags, payload, pkt.timestamp_us);
+    const size_t data_off = static_cast<size_t>((*doff_byte >> 4) & 0x0Fu) * 4u;
+    if (data_off < 20 || data_off > tcp_packet.size()) return;
+
+    src.port = *sp;
+    dst.port = *dp;
+    process_tcp_segment(src, dst, *seq, *flags_byte, tcp_packet.subspan(data_off), pkt.timestamp_us);
 }
 
-void TcpReassembler::process_tcp_segment(std::string_view src_ip, uint16_t src_port,
-                                         std::string_view dst_ip, uint16_t dst_port,
+void TcpReassembler::reap_capacity(uint64_t now_us) {
+    flush_expired(now_us);
+    if (flows_.size() < max_flows_) return;
+
+    for (auto it = flows_.begin(); it != flows_.end() && flows_.size() >= max_flows_;) {
+        if (it->second.emitted) {
+            it = flows_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void TcpReassembler::process_tcp_segment(const ParsedEndpoint& src, const ParsedEndpoint& dst,
                                          uint32_t seq, uint8_t tcp_flags,
                                          std::span<const uint8_t> payload, uint64_t ts_us) {
-    bool a_is_first = true;
-    const std::string key = make_canonical_key(src_ip, src_port, dst_ip, dst_port, a_is_first);
-
+    const FlowTuple key = make_canonical_tuple(src, dst);
     auto it = flows_.find(key);
     if (it == flows_.end()) {
         if (flows_.size() >= max_flows_) {
-            flush_expired(ts_us);
+            reap_capacity(ts_us);
         }
         if (flows_.size() >= max_flows_) {
             ++dropped_flows_;
             return;
         }
+        const bool src_client = src_is_tls_initiator(src.port, dst.port, tcp_flags, payload);
+        const ParsedEndpoint& cli = src_client ? src : dst;
+        const ParsedEndpoint& srv = src_client ? dst : src;
+
         FlowContext ctx;
-        ctx.flow_id = key + "@" + std::to_string(ts_us);
+        ctx.af = cli.af;
+        ctx.client_ip_bytes = cli.ip;
+        ctx.server_ip_bytes = srv.ip;
+        ctx.client_ip = format_ip(cli.af, cli.ip);
+        ctx.client_port = cli.port;
+        ctx.server_ip = format_ip(srv.af, srv.ip);
+        ctx.server_port = srv.port;
         ctx.first_seen_us = ts_us;
         ctx.last_seen_us = ts_us;
-        // Assume initiator if SYN without ACK, or dst_port == 443
-        const bool is_syn_only = (tcp_flags & 0x02u) && !(tcp_flags & 0x10u);
-        if (is_syn_only || dst_port == 443 || (!payload.empty() && payload[0] == kTlsContentHandshake && src_port != 443)) {
-            ctx.client_ip = std::string(src_ip);
-            ctx.client_port = src_port;
-            ctx.server_ip = std::string(dst_ip);
-            ctx.server_port = dst_port;
-        } else {
-            ctx.client_ip = std::string(dst_ip);
-            ctx.client_port = dst_port;
-            ctx.server_ip = std::string(src_ip);
-            ctx.server_port = src_port;
-        }
+        ctx.flow_id = format_ip(key.af, key.ip_lo) + ":" + std::to_string(key.port_lo) + "<->" +
+                      format_ip(key.af, key.ip_hi) + ":" + std::to_string(key.port_hi) + "@" +
+                      std::to_string(ts_us);
         it = flows_.emplace(key, std::move(ctx)).first;
     }
 
@@ -209,18 +287,17 @@ void TcpReassembler::process_tcp_segment(std::string_view src_ip, uint16_t src_p
 
     if (flow.emitted) {
         if ((tcp_flags & 0x02u) && !(tcp_flags & 0x10u)) {
-            // Port reuse: reset flow context for new connection
             flows_.erase(it);
-            process_tcp_segment(src_ip, src_port, dst_ip, dst_port, seq, tcp_flags, payload, ts_us);
+            process_tcp_segment(src, dst, seq, tcp_flags, payload, ts_us);
         }
         return;
     }
 
-    const bool from_client = (src_ip == flow.client_ip && src_port == flow.client_port);
+    const bool from_client = (src.port == flow.client_port && src.ip == flow.client_ip_bytes);
     TcpDirectionBuffer& dir = from_client ? flow.c2s : flow.s2c;
 
     if (!dir.initialized) {
-        if (tcp_flags & 0x02u) {  // SYN consumes 1 seq number
+        if (tcp_flags & 0x02u) {
             dir.next_seq = seq + 1u;
             dir.initialized = true;
         } else if (!payload.empty()) {
@@ -234,9 +311,38 @@ void TcpReassembler::process_tcp_segment(std::string_view src_ip, uint16_t src_p
         parse_flow_tls(flow, from_client);
     }
 
-    if ((tcp_flags & 0x01u) || (tcp_flags & 0x04u)) {  // FIN or RST
+    if ((tcp_flags & 0x01u) || (tcp_flags & 0x04u)) {
         dir.closed_or_done = true;
         maybe_emit(flow, true);
+    }
+}
+
+void TcpReassembler::drain_ooo(TcpDirectionBuffer& dir) {
+    while (!dir.ooo_segments.empty() && dir.stream_bytes.size() < kMaxTlsHandshakeBytes) {
+        // Select queued segment closest at or behind next_seq under 32-bit modular arithmetic.
+        auto best = dir.ooo_segments.end();
+        int32_t best_diff = std::numeric_limits<int32_t>::max();
+        for (auto it = dir.ooo_segments.begin(); it != dir.ooo_segments.end(); ++it) {
+            const int32_t d = static_cast<int32_t>(it->seq - dir.next_seq);
+            if (d <= 0 && d < best_diff) {
+                best_diff = d;
+                best = it;
+            }
+        }
+        if (best == dir.ooo_segments.end()) break;
+
+        const uint32_t overlap = static_cast<uint32_t>(-best_diff);
+        if (overlap < best->data.size()) {
+            const size_t avail = best->data.size() - overlap;
+            const size_t copy_n = std::min(kMaxTlsHandshakeBytes - dir.stream_bytes.size(), avail);
+            dir.stream_bytes.insert(
+                dir.stream_bytes.end(),
+                best->data.begin() + static_cast<ptrdiff_t>(overlap),
+                best->data.begin() + static_cast<ptrdiff_t>(overlap + copy_n));
+            dir.next_seq += static_cast<uint32_t>(copy_n);
+        }
+        dir.buffered_ooo_bytes -= best->data.size();
+        dir.ooo_segments.erase(best);
     }
 }
 
@@ -250,41 +356,20 @@ void TcpReassembler::append_tcp_bytes(TcpDirectionBuffer& dir, uint32_t seq,
     const int32_t diff = static_cast<int32_t>(seq - dir.next_seq);
     if (diff <= 0) {
         const uint32_t overlap = static_cast<uint32_t>(-diff);
-        if (overlap >= payload.size()) return;  // Duplicate / retransmission
+        if (overlap >= payload.size()) return;
         auto fresh = payload.subspan(overlap);
-        const size_t room = kMaxTlsHandshakeBytes - dir.stream_bytes.size();
-        const size_t to_copy = std::min(room, fresh.size());
+        const size_t copy_n = std::min(kMaxTlsHandshakeBytes - dir.stream_bytes.size(), fresh.size());
         dir.stream_bytes.insert(dir.stream_bytes.end(), fresh.begin(),
-                                fresh.begin() + static_cast<ptrdiff_t>(to_copy));
-        dir.next_seq += static_cast<uint32_t>(to_copy);
-
-        // Drain contiguous out-of-order buffered segments
-        while (!dir.ooo_segments.empty()) {
-            auto first = dir.ooo_segments.begin();
-            const int32_t ooo_diff = static_cast<int32_t>(first->first - dir.next_seq);
-            if (ooo_diff > 0) break;
-
-            const uint32_t ooo_overlap = static_cast<uint32_t>(-ooo_diff);
-            if (ooo_overlap < first->second.size()) {
-                const size_t avail = first->second.size() - ooo_overlap;
-                const size_t r = kMaxTlsHandshakeBytes - dir.stream_bytes.size();
-                const size_t copy_n = std::min(r, avail);
-                dir.stream_bytes.insert(
-                    dir.stream_bytes.end(),
-                    first->second.begin() + static_cast<ptrdiff_t>(ooo_overlap),
-                    first->second.begin() + static_cast<ptrdiff_t>(ooo_overlap + copy_n));
-                dir.next_seq += static_cast<uint32_t>(copy_n);
-            }
-            dir.buffered_ooo_bytes -= first->second.size();
-            dir.ooo_segments.erase(first);
-        }
-    } else {
-        if (dir.buffered_ooo_bytes + payload.size() <= kMaxTlsHandshakeBytes) {
-            auto [it, inserted] = dir.ooo_segments.emplace(
-                seq, std::vector<uint8_t>(payload.begin(), payload.end()));
-            if (inserted) {
-                dir.buffered_ooo_bytes += payload.size();
-            }
+                                fresh.begin() + static_cast<ptrdiff_t>(copy_n));
+        dir.next_seq += static_cast<uint32_t>(copy_n);
+        drain_ooo(dir);
+    } else if (dir.ooo_segments.size() < kMaxOooSegmentsPerDir &&
+               dir.buffered_ooo_bytes + payload.size() <= kMaxTlsHandshakeBytes) {
+        const bool dup = std::any_of(dir.ooo_segments.begin(), dir.ooo_segments.end(),
+                                     [seq](const TcpSegmentSlot& s) { return s.seq == seq; });
+        if (!dup) {
+            dir.buffered_ooo_bytes += payload.size();
+            dir.ooo_segments.push_back(TcpSegmentSlot{seq, {payload.begin(), payload.end()}});
         }
     }
 }
@@ -333,11 +418,7 @@ void TcpReassembler::maybe_emit(FlowContext& flow, bool force) {
     bool ready = force;
     if (!ready && flow.server_hello.has_value()) {
         const uint16_t ver = flow.server_hello->negotiated_version.value_or(flow.server_hello->legacy_version);
-        if (ver == kTlsVersion13) {
-            // TLS 1.3 Certificate is encrypted; emit immediately upon ServerHello
-            ready = true;
-        } else if (flow.certificate.has_value() || flow.s2c.closed_or_done) {
-            // TLS 1.2 or older: emit once cleartext Certificate arrives or stream advances
+        if (ver == kTlsVersion13 || flow.certificate.has_value() || flow.s2c.closed_or_done) {
             ready = true;
         }
     }
@@ -350,12 +431,12 @@ void TcpReassembler::maybe_emit(FlowContext& flow, bool force) {
     art.src_port = flow.client_port;
     art.dst_ip = flow.server_ip;
     art.dst_port = flow.server_port;
-    art.client_hello = *flow.client_hello;
-    art.server_hello = flow.server_hello;
+    art.client_hello = std::move(*flow.client_hello);
+    art.server_hello = std::move(flow.server_hello);
     if (flow.certificate.has_value()) {
-        art.certificate = *flow.certificate;
-    } else if (flow.server_hello.has_value()) {
-        const uint16_t ver = flow.server_hello->negotiated_version.value_or(flow.server_hello->legacy_version);
+        art.certificate = std::move(*flow.certificate);
+    } else if (art.server_hello.has_value()) {
+        const uint16_t ver = art.server_hello->negotiated_version.value_or(art.server_hello->legacy_version);
         art.certificate.source = (ver == kTlsVersion13) ? "ENCRYPTED_TLS13" : "UNOBSERVED";
     }
     art.had_hello_retry_request = flow.had_hello_retry_request;
@@ -364,6 +445,8 @@ void TcpReassembler::maybe_emit(FlowContext& flow, bool force) {
     flow.emitted = true;
     flow.c2s.closed_or_done = true;
     flow.s2c.closed_or_done = true;
+    release_flow_buffers(flow);
+
     if (on_artifact_) {
         on_artifact_(std::move(art));
     }
@@ -374,7 +457,7 @@ void TcpReassembler::flush_expired(uint64_t now_us) {
         const uint64_t age = (now_us >= it->second.last_seen_us)
                                  ? (now_us - it->second.last_seen_us)
                                  : 0;
-        if (it->second.emitted || age >= flow_ttl_us_) {
+        if (age >= flow_ttl_us_) {
             if (!it->second.emitted) {
                 maybe_emit(it->second, true);
             }

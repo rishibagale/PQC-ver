@@ -1,4 +1,5 @@
 #include "edge/async_batcher.hpp"
+#include "pqc/constants.hpp"
 #include "pqc/gzip.hpp"
 
 #include <curl/curl.h>
@@ -55,6 +56,7 @@ HttpResponse CurlTransportClient::post_batch(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(cfg_.request_timeout_ms));
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
@@ -70,6 +72,7 @@ HttpResponse CurlTransportClient::post_batch(const std::string& url,
     }
 
     struct curl_slist* slist = nullptr;
+    slist = curl_slist_append(slist, "Expect:");  // Prevent 1s Expect: 100-continue stalls on >1 KiB HTTP/1.1 POSTs
     for (const auto& [k, v] : headers) {
         std::string line = k + ": " + v;
         slist = curl_slist_append(slist, line.c_str());
@@ -160,6 +163,8 @@ void AsyncBatcher::init_spool_db() {
         }
         return;
     }
+    sqlite3_busy_timeout(db_, 2000);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
     const char* ddl =
         "CREATE TABLE IF NOT EXISTS pending_batches ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -328,6 +333,7 @@ bool AsyncBatcher::send_with_retries(const BatchRequest& req) {
 }
 
 void AsyncBatcher::worker_loop(std::stop_token stoken) {
+    const std::string boot_nonce = make_rfc4122_uuid_v4().substr(0, 8);
     const auto flush_wait = std::chrono::milliseconds(std::max<uint32_t>(cfg_.flush_interval_ms, 20u));
     while (!stoken.stop_requested()) {
         std::vector<HandshakeArtifact> batch;
@@ -348,13 +354,12 @@ void AsyncBatcher::worker_loop(std::stop_token stoken) {
         if (!batch.empty()) {
             BatchRequest req;
             req.sensor_id = cfg_.sensor_id;
-            req.batch_id = cfg_.sensor_id + "-" + std::to_string(++batch_seq_);
+            req.batch_id = cfg_.sensor_id + "-" + boot_nonce + "-" + std::to_string(++batch_seq_);
             req.artifacts = std::move(batch);
             send_with_retries(req);
         }
     }
 
-    // Final drain on shutdown
     while (true) {
         std::vector<HandshakeArtifact> tail;
         {
@@ -367,7 +372,7 @@ void AsyncBatcher::worker_loop(std::stop_token stoken) {
         if (tail.empty()) break;
         BatchRequest req;
         req.sensor_id = cfg_.sensor_id;
-        req.batch_id = cfg_.sensor_id + "-" + std::to_string(++batch_seq_);
+        req.batch_id = cfg_.sensor_id + "-" + boot_nonce + "-" + std::to_string(++batch_seq_);
         req.artifacts = std::move(tail);
         send_with_retries(req);
     }
