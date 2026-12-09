@@ -12,6 +12,7 @@
 ![Standards](https://img.shields.io/badge/NIST-FIPS%20203%20%7C%20204%20%7C%20RFC%2010024-6366F1)
 ![CBOM](https://img.shields.io/badge/CycloneDX-1.6%20CBOM-06B6D4)
 ![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan%20%2B%20UBSan%20Passing-22C55E)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
 [Why PQC Scanner](#why-this-scanner-exists--real-world-utility) ·
 [Interactive Architecture](#interactive-system-structure) ·
@@ -19,7 +20,8 @@
 [Posture Tiers](#posture-classification--protocol-coverage) ·
 [CLI & API](#cli-api--configuration-reference) ·
 [Deployment & CI](#continuous-verification--cloud-deployment) ·
-[Troubleshooting](#troubleshooting--engineering-notes)
+[Troubleshooting](#troubleshooting--engineering-notes) ·
+[License](#license)
 
 </div>
 
@@ -580,3 +582,11 @@ $env:PQC_IAM_TOKEN = gcloud auth print-identity-token --audiences="https://<CLOU
 - **Standalone `.pcapng` files**: `pqc_edge`'s built-in offline reader targets standard `libpcap` magic (`0xa1b2c3d4`, `0xd4c3b2a1`, nanosecond `0xa1b23c4d`). Convert `pcapng` traces first using `editcap -F pcap input.pcapng output.pcap`.
 
 </details>
+
+---
+
+## License
+
+Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)) — `Copyright 2026 rishibagale`.
+
+Key open-source dependencies retain their respective licenses (`liboqs`, `cpp-httplib`, `nlohmann/json`, `OpenSSL`, `libcurl`, `libpcap`, `zlib`, `SQLite3`, and `GoogleTest`).
