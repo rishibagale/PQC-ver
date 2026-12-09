@@ -60,6 +60,10 @@ target_link_libraries(pqc_worker_lib
 )
 
 pqc_enable_strict_warnings(pqc_worker_lib)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC 13/15 libstdc++ <regex> inside cpp-httplib emits false-positive -Wmaybe-uninitialized under ASan
+    set_source_files_properties(src/server.cpp PROPERTIES COMPILE_OPTIONS "-Wno-maybe-uninitialized")
+endif()
 
 add_executable(pqc_worker src/main.cpp)
 target_link_libraries(pqc_worker PRIVATE pqc_worker_lib)

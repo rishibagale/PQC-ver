@@ -1,4 +1,5 @@
 #include "edge/async_batcher.hpp"
+#include "pqc/constants.hpp"
 #include "pqc/gzip.hpp"
 
 #include <gtest/gtest.h>
