@@ -537,7 +537,7 @@ Hardening limits enforced in source:
 
 ### GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))
 
-Every push/PR to `main` (plus weekly Monday regression runs) executes two automated Ubuntu jobs with zero local toolchain requirements:
+Every push to `main`, `sys/**`, `feat/**`, or `fix/**` (plus PRs to `main` and weekly Monday regression runs) executes two automated Ubuntu jobs with per-branch concurrency cancellation and zero local toolchain requirements:
 
 1. **`Build, ctest (AVX2 liboqs) & E2E PCAP Smoke Test`**:
    - Builds & caches `liboqs 0.16.0` (`-DOQS_DIST_BUILD=ON -DOQS_USE_AVX2_INSTRUCTIONS=ON`).
@@ -556,6 +556,18 @@ Every push/PR to `main` (plus weekly Monday regression runs) executes two automa
 | [`test_classifier.cpp`](tests/test_classifier.cpp) | `CNSA_2_0_COMPLIANT`, `HYBRID_PQC_READY`, `DRAFT_PQC_DEPRECATED`, `DOWNGRADE_DETECTED`, and CycloneDX CBOM sig-level/UUIDv4 validation. |
 | [`test_batcher.cpp`](tests/test_batcher.cpp) | Zlib batch compression, outage persistence into SQLite spool, and automatic FIFO replay upon recovery. |
 | [`test_e2e_loopback.cpp`](tests/test_e2e_loopback.cpp) | Live loopback `CurlTransportClient` <-> `WorkerServer` `gzip` HTTP round-trip, `BatchThreadPool` dispatch, and `401` Bearer rejection spooling. |
+
+### Repository Branch Topology
+
+| Branch | Scope & Owned Files |
+| :--- | :--- |
+| `main` | Protected integration & release trunk (all CI & sanitizers green) |
+| `sys/shared-wire` | `shared/` (`WireCursor`, IANA constants, gzip helpers, JSON wire contracts) |
+| `sys/edge-sensor` | `edge_sensor/` (`pcap_reader`, `FlowTuple` reassembler, TLS/DER parser, WAL batcher) |
+| `sys/cloud-worker` | `cloud_worker/` (`OqsVerifier`/`ThreadOqsCache`, `BatchThreadPool`, classifier, CycloneDX CBOM) |
+| `sys/infra-ci-docs` | `.github/workflows/ci.yml`, `cloudbuild.yaml`, `infra/`, `tools/`, `README.md` |
+| `feat/live-tls13-sslkeylog` | Roadmap: TLS 1.3 `SSLKEYLOGFILE` cert inspection for full `CNSA_2_0_COMPLIANT` audit |
+| `feat/active-sni-probe` | Roadmap: Active out-of-band `ACTIVE_SNI_PROBE` TLS/X.509 metadata fallback |
 
 ### Google Cloud Run Gen2 Deployment ([`cloudbuild.yaml`](cloudbuild.yaml) & [`infra/deploy_cloud_run.ps1`](infra/deploy_cloud_run.ps1))
 

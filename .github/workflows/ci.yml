@@ -2,13 +2,21 @@ name: PQC Scanner CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "sys/**"
+      - "feat/**"
+      - "fix/**"
   pull_request:
     branches: [main]
   schedule:
     # Weekly regression check to catch toolchain / dependency drift
     - cron: "0 6 * * 1"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
