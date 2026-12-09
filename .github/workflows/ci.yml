@@ -1,0 +1,198 @@
+name: PQC Scanner CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly regression check to catch toolchain / dependency drift
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build, ctest (AVX2 liboqs) & E2E PCAP Smoke Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & packet-analysis dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libssl-dev \
+            libcurl4-openssl-dev \
+            libpcap-dev \
+            libsqlite3-dev \
+            zlib1g-dev \
+            tshark \
+            jq \
+            curl
+
+      - name: Cache liboqs 0.16.0 (AVX2 + OQS_DIST_BUILD)
+        id: cache-liboqs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/liboqs-0.16.0
+          key: liboqs-0.16.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build and install liboqs 0.16.0
+        if: steps.cache-liboqs.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth=1 --branch 0.16.0 https://github.com/open-quantum-safe/liboqs.git "${{ runner.temp }}/liboqs-src"
+          cmake -GNinja -S "${{ runner.temp }}/liboqs-src" -B "${{ runner.temp }}/liboqs-build" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DOQS_BUILD_ONLY_LIB=ON \
+            -DOQS_DIST_BUILD=ON \
+            -DOQS_USE_AVX2_INSTRUCTIONS=ON \
+            -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/liboqs-0.16.0"
+          cmake --build "${{ runner.temp }}/liboqs-build" --parallel "$(nproc)"
+          cmake --install "${{ runner.temp }}/liboqs-build"
+
+      - name: Export liboqs paths
+        run: |
+          echo "CMAKE_PREFIX_PATH=${{ runner.temp }}/liboqs-0.16.0" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${{ runner.temp }}/liboqs-0.16.0/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Configure and build C++20 targets
+        run: |
+          cmake -GNinja -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPQC_BUILD_EDGE=ON \
+            -DPQC_ENABLE_LIBPCAP=ON \
+            -DPQC_BUILD_WORKER=ON \
+            -DPQC_BUILD_TESTS=ON
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Run GoogleTest suite (ctest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify zero liboqs linkage on edge binary
+        run: |
+          ldd build/edge_sensor/pqc_edge
+          if ldd build/edge_sensor/pqc_edge | grep -q liboqs; then
+            echo "ERROR: pqc_edge must not link liboqs"
+            exit 1
+          fi
+
+      - name: Generate synthetic PQC PCAP & cross-check with tshark
+        run: |
+          python3 -m py_compile tools/pcap_gen.py tools/gemini_advisor.py
+          python3 tools/pcap_gen.py --out tests/fixtures/sample_pqc.pcap
+          tshark -r tests/fixtures/sample_pqc.pcap -Y "tls.handshake.type == 1"
+
+      - name: Run E2E edge-to-worker verification
+        run: |
+          ./build/cloud_worker/pqc_worker > worker.log 2>&1 &
+          WORKER_PID=$!
+          trap "kill $WORKER_PID || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/healthz > healthz.json; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          cat healthz.json
+          jq -e '.status == "ok"' healthz.json
+
+          ./build/edge_sensor/pqc_edge \
+            --pcap tests/fixtures/sample_pqc.pcap \
+            --endpoint http://127.0.0.1:8080/v1/verify-batch \
+            --batch-size 2 \
+            --flush-ms 200 \
+            --spool-db /tmp/ci_spool.db \
+            --output verdicts.jsonl
+
+          cat verdicts.jsonl
+          grep -q '"posture_tier":"HYBRID_PQC_READY"' verdicts.jsonl
+          grep -q '"posture_tier":"DRAFT_PQC_DEPRECATED"' verdicts.jsonl
+          grep -q '"posture_tier":"DOWNGRADE_DETECTED"' verdicts.jsonl
+
+          {
+            echo "## PQC Scanner CI Summary"
+            echo "### Worker /healthz"
+            echo '```json'
+            jq . healthz.json
+            echo '```'
+            echo "### E2E Verdicts"
+            echo '```json'
+            cat verdicts.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload built binaries & E2E outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: pqc-scanner-linux-x86_64
+          path: |
+            build/edge_sensor/pqc_edge
+            build/cloud_worker/pqc_worker
+            verdicts.jsonl
+            healthz.json
+
+  sanitizers:
+    name: ASan + UBSan Memory & UB Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libssl-dev \
+            libcurl4-openssl-dev \
+            libpcap-dev \
+            libsqlite3-dev \
+            zlib1g-dev
+
+      - name: Restore or build liboqs 0.16.0
+        id: cache-liboqs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/liboqs-0.16.0
+          key: liboqs-0.16.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build liboqs 0.16.0 on cache miss
+        if: steps.cache-liboqs.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth=1 --branch 0.16.0 https://github.com/open-quantum-safe/liboqs.git "${{ runner.temp }}/liboqs-src"
+          cmake -GNinja -S "${{ runner.temp }}/liboqs-src" -B "${{ runner.temp }}/liboqs-build" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DOQS_BUILD_ONLY_LIB=ON \
+            -DOQS_DIST_BUILD=ON \
+            -DOQS_USE_AVX2_INSTRUCTIONS=ON \
+            -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/liboqs-0.16.0"
+          cmake --build "${{ runner.temp }}/liboqs-build" --parallel "$(nproc)"
+          cmake --install "${{ runner.temp }}/liboqs-build"
+
+      - name: Build and run ctest with ASan + UBSan
+        env:
+          CMAKE_PREFIX_PATH: ${{ runner.temp }}/liboqs-0.16.0
+          LD_LIBRARY_PATH: ${{ runner.temp }}/liboqs-0.16.0/lib
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          cmake -GNinja -B build-asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DPQC_BUILD_EDGE=ON \
+            -DPQC_ENABLE_LIBPCAP=ON \
+            -DPQC_BUILD_WORKER=ON \
+            -DPQC_BUILD_TESTS=ON
+          cmake --build build-asan --parallel "$(nproc)"
+          ctest --test-dir build-asan --output-on-failure

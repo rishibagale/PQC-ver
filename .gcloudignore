@@ -1,8 +1,7 @@
 .git/
+.github/
 .gitignore
 build/
-out/
-cmake-build-*/
 .venv/
 __pycache__/
 .pytest_cache/
