@@ -84,9 +84,6 @@ BatchResponse WorkerServer::process_batch(const BatchRequest& req) const {
 
 bool WorkerServer::start_blocking() {
     auto& svr = impl_->svr;
-    svr.new_task_queue = [this]() {
-        return new httplib::ThreadPool(static_cast<size_t>(std::max(2, cfg_.threads)));
-    };
     svr.set_payload_max_length(kMaxBatchDecompressedBytes);
 
     svr.Get("/healthz", [this](const httplib::Request&, httplib::Response& res) {

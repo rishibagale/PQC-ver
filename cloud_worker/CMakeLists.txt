@@ -1,14 +1,19 @@
 include(FetchContent)
 
 find_package(liboqs CONFIG QUIET)
-if(NOT liboqs_FOUND)
+if(TARGET OQS::oqs)
+    set(PQC_OQS_TARGET OQS::oqs)
+elseif(TARGET oqs)
+    set(PQC_OQS_TARGET oqs)
+else()
     find_library(OQS_LIBRARY NAMES oqs REQUIRED)
     find_path(OQS_INCLUDE_DIR NAMES oqs/oqs.h REQUIRED)
-    add_library(OQS::oqs UNKNOWN IMPORTED)
-    set_target_properties(OQS::oqs PROPERTIES
+    add_library(pqc_oqs_imported UNKNOWN IMPORTED)
+    set_target_properties(pqc_oqs_imported PROPERTIES
         IMPORTED_LOCATION "${OQS_LIBRARY}"
         INTERFACE_INCLUDE_DIRECTORIES "${OQS_INCLUDE_DIR}"
     )
+    set(PQC_OQS_TARGET pqc_oqs_imported)
 endif()
 
 find_package(OpenSSL REQUIRED)
@@ -44,10 +49,12 @@ target_include_directories(pqc_worker_lib
         ${cpp_httplib_SOURCE_DIR}
 )
 
+target_compile_definitions(pqc_worker_lib PRIVATE CPPHTTPLIB_THREAD_POOL_COUNT=8)
+
 target_link_libraries(pqc_worker_lib
     PUBLIC
         pqc_shared
-        OQS::oqs
+        ${PQC_OQS_TARGET}
         OpenSSL::Crypto
         Threads::Threads
 )

@@ -63,22 +63,41 @@ jobs:
 
       - name: Configure and build C++20 targets
         run: |
-          cmake -GNinja -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPQC_BUILD_EDGE=ON \
-            -DPQC_ENABLE_LIBPCAP=ON \
-            -DPQC_BUILD_WORKER=ON \
-            -DPQC_BUILD_TESTS=ON
-          cmake --build build --parallel "$(nproc)"
+          set -o pipefail
+          if ! (cmake -GNinja -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DPQC_BUILD_EDGE=ON \
+              -DPQC_ENABLE_LIBPCAP=ON \
+              -DPQC_BUILD_WORKER=ON \
+              -DPQC_BUILD_TESTS=ON \
+            && cmake --build build --parallel "$(nproc)") > build.log 2>&1; then
+            cat build.log
+            grep -iE 'CMake Error|error:|fatal error|undefined reference|No such file' build.log | head -n 8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            tail -n 2 build.log | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+          cat build.log
 
       - name: Run GoogleTest suite (ctest)
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          if ! ctest --test-dir build --output-on-failure > ctest.log 2>&1; then
+            cat ctest.log
+            grep -iE 'FAILED|ERROR|Expected|Actual' ctest.log | head -n 8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+          cat ctest.log
 
       - name: Verify zero liboqs linkage on edge binary
         run: |
           ldd build/edge_sensor/pqc_edge
           if ldd build/edge_sensor/pqc_edge | grep -q liboqs; then
-            echo "ERROR: pqc_edge must not link liboqs"
+            echo "::error::pqc_edge must not link liboqs"
             exit 1
           fi
 
@@ -187,12 +206,23 @@ jobs:
           LD_LIBRARY_PATH: ${{ runner.temp }}/liboqs-0.16.0/lib
           ASAN_OPTIONS: detect_leaks=0
         run: |
-          cmake -GNinja -B build-asan \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DPQC_BUILD_EDGE=ON \
-            -DPQC_ENABLE_LIBPCAP=ON \
-            -DPQC_BUILD_WORKER=ON \
-            -DPQC_BUILD_TESTS=ON
-          cmake --build build-asan --parallel "$(nproc)"
-          ctest --test-dir build-asan --output-on-failure
+          set -o pipefail
+          if ! (cmake -GNinja -B build-asan \
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+              -DPQC_BUILD_EDGE=ON \
+              -DPQC_ENABLE_LIBPCAP=ON \
+              -DPQC_BUILD_WORKER=ON \
+              -DPQC_BUILD_TESTS=ON \
+            && cmake --build build-asan --parallel "$(nproc)" \
+            && ctest --test-dir build-asan --output-on-failure) > asan.log 2>&1; then
+            cat asan.log
+            grep -iE 'CMake Error|error:|fatal error|FAILED|AddressSanitizer|runtime error' asan.log | head -n 8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            tail -n 2 asan.log | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+          cat asan.log
