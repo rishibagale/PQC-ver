@@ -13,6 +13,7 @@ struct EdgeConfig {
     std::string bpf_filter{"tcp port 443"};
     std::string cloud_endpoint{"http://127.0.0.1:8080/v1/verify-batch"};
     std::string bearer_token;
+    std::string iam_identity_token;
     std::string client_cert_path;
     std::string client_key_path;
     std::string ca_cert_path;
