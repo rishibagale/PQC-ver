@@ -105,7 +105,21 @@ jobs:
         run: |
           python3 -m py_compile tools/pcap_gen.py tools/gemini_advisor.py
           python3 tools/pcap_gen.py --out tests/fixtures/sample_pqc.pcap
-          tshark -r tests/fixtures/sample_pqc.pcap -Y "tls.handshake.type == 1"
+          {
+            ls -la tests/fixtures/sample_pqc.pcap
+            capinfos tests/fixtures/sample_pqc.pcap || true
+            tshark --version || true
+            tshark -r tests/fixtures/sample_pqc.pcap -Y "tls.handshake.type == 1"
+          } > tshark.log 2>&1 || {
+            rc=$?
+            cat tshark.log
+            echo "::error::tshark verification failed with exit code ${rc}"
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::${line}"
+            done < tshark.log
+            exit "$rc"
+          }
+          cat tshark.log
 
       - name: Run E2E edge-to-worker verification
         run: |
@@ -113,28 +127,57 @@ jobs:
           WORKER_PID=$!
           trap "kill $WORKER_PID || true" EXIT
 
+          ready=0
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8080/healthz > healthz.json; then
+              ready=1
               break
             fi
             sleep 0.5
           done
 
+          if [ "$ready" -ne 1 ]; then
+            cat worker.log
+            echo "::error::pqc_worker failed to become healthy on port 8080"
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::${line}"
+            done < worker.log
+            exit 1
+          fi
+
           cat healthz.json
           jq -e '.status == "ok"' healthz.json
 
-          ./build/edge_sensor/pqc_edge \
+          if ! ./build/edge_sensor/pqc_edge \
             --pcap tests/fixtures/sample_pqc.pcap \
             --endpoint http://127.0.0.1:8080/v1/verify-batch \
             --batch-size 2 \
             --flush-ms 200 \
             --spool-db /tmp/ci_spool.db \
-            --output verdicts.jsonl
+            --output verdicts.jsonl > edge.log 2>&1; then
+            rc=$?
+            cat edge.log
+            cat worker.log
+            echo "::error::pqc_edge exited with code ${rc}"
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::${line}"
+            done < edge.log
+            exit "$rc"
+          fi
 
+          cat edge.log
           cat verdicts.jsonl
-          grep -q '"posture_tier":"HYBRID_PQC_READY"' verdicts.jsonl
-          grep -q '"posture_tier":"DRAFT_PQC_DEPRECATED"' verdicts.jsonl
-          grep -q '"posture_tier":"DOWNGRADE_DETECTED"' verdicts.jsonl
+
+          for tier in HYBRID_PQC_READY DRAFT_PQC_DEPRECATED DOWNGRADE_DETECTED; do
+            if ! grep -q "\"posture_tier\":\"${tier}\"" verdicts.jsonl; then
+              echo "::error::Missing expected verdict tier: ${tier}"
+              while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error::verdict: ${line}"
+              done < verdicts.jsonl
+              cat worker.log
+              exit 1
+            fi
+          done
 
           {
             echo "## PQC Scanner CI Summary"
