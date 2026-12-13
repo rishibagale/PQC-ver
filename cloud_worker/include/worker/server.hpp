@@ -12,6 +12,7 @@ struct WorkerConfig {
     int port{8080};
     int threads{4};
     std::string bearer_token;
+    bool enable_kem_encaps{false};
 };
 
 class WorkerServer {

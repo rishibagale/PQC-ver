@@ -40,6 +40,7 @@ jobs:
             libpcap-dev \
             libsqlite3-dev \
             zlib1g-dev \
+            python3-jsonschema \
             tshark \
             jq \
             curl
@@ -159,7 +160,8 @@ jobs:
             --batch-size 2 \
             --flush-ms 200 \
             --spool-db /tmp/ci_spool.db \
-            --output verdicts.jsonl > edge.log 2>&1; then
+            --output verdicts.jsonl \
+            --cbom-out cbom.json > edge.log 2>&1; then
             rc=$?
             cat edge.log
             cat worker.log
@@ -172,6 +174,7 @@ jobs:
 
           cat edge.log
           cat verdicts.jsonl
+          test -s cbom.json
 
           for tier in HYBRID_PQC_READY DRAFT_PQC_DEPRECATED DOWNGRADE_DETECTED; do
             if ! grep -q "\"posture_tier\":\"${tier}\"" verdicts.jsonl; then
@@ -186,6 +189,13 @@ jobs:
               exit 1
             fi
           done
+
+          kill "$WORKER_PID" || true
+          wait "$WORKER_PID" 2>/dev/null || true
+
+          python3 evals/run_evals.py \
+            --edge-bin ./build/edge_sensor/pqc_edge \
+            --worker-bin ./build/cloud_worker/pqc_worker
 
           {
             echo "## PQC Scanner CI Summary"
@@ -207,10 +217,11 @@ jobs:
             build/edge_sensor/pqc_edge
             build/cloud_worker/pqc_worker
             verdicts.jsonl
+            cbom.json
             healthz.json
 
   sanitizers:
-    name: ASan + UBSan Memory & UB Check
+    name: ASan + UBSan + LSan Memory, Leak & UB Check
     runs-on: ubuntu-latest
 
     steps:
@@ -229,7 +240,9 @@ jobs:
             libcurl4-openssl-dev \
             libpcap-dev \
             libsqlite3-dev \
-            zlib1g-dev
+            zlib1g-dev \
+            python3-jsonschema \
+            tshark
 
       - name: Restore or build liboqs 0.16.0
         id: cache-liboqs
@@ -251,11 +264,11 @@ jobs:
           cmake --build "${{ runner.temp }}/liboqs-build" --parallel "$(nproc)"
           cmake --install "${{ runner.temp }}/liboqs-build"
 
-      - name: Build and run ctest with ASan + UBSan
+      - name: Build and run ctest + E2E evals with ASan + UBSan + LSan
         env:
           CMAKE_PREFIX_PATH: ${{ runner.temp }}/liboqs-0.16.0
           LD_LIBRARY_PATH: ${{ runner.temp }}/liboqs-0.16.0/lib
-          ASAN_OPTIONS: detect_leaks=0
+          ASAN_OPTIONS: detect_leaks=1
         run: |
           set -o pipefail
           if ! (cmake -GNinja -B build-asan \
@@ -266,9 +279,10 @@ jobs:
               -DPQC_BUILD_WORKER=ON \
               -DPQC_BUILD_TESTS=ON \
             && cmake --build build-asan --parallel "$(nproc)" \
-            && ctest --test-dir build-asan --output-on-failure) > asan.log 2>&1; then
+            && ctest --test-dir build-asan --output-on-failure \
+            && python3 evals/run_evals.py --edge-bin ./build-asan/edge_sensor/pqc_edge --worker-bin ./build-asan/cloud_worker/pqc_worker) > asan.log 2>&1; then
             cat asan.log
-            grep -iE 'CMake Error|error:|fatal error|FAILED|AddressSanitizer|runtime error' asan.log | head -n 8 | while IFS= read -r line; do
+            grep -iE 'CMake Error|error:|fatal error|FAILED|AddressSanitizer|LeakSanitizer|runtime error' asan.log | head -n 8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             tail -n 2 asan.log | while IFS= read -r line; do
@@ -277,3 +291,59 @@ jobs:
             exit 1
           fi
           cat asan.log
+
+  fuzz-and-eval:
+    name: Clang libFuzzer Corpus & Exploration Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang + libFuzzer dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libcurl4-openssl-dev \
+            libsqlite3-dev \
+            zlib1g-dev
+
+      - name: Build fuzz harnesses & execute seeded libFuzzer runs
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+        run: |
+          set -o pipefail
+          mkdir -p fuzz_crashes
+          if ! (cmake -GNinja -B build-fuzz \
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer" \
+              -DPQC_BUILD_EDGE=ON \
+              -DPQC_ENABLE_LIBPCAP=OFF \
+              -DPQC_BUILD_WORKER=OFF \
+              -DPQC_BUILD_TESTS=OFF \
+              -DPQC_BUILD_FUZZERS=ON \
+            && cmake --build build-fuzz --parallel "$(nproc)") > fuzz_build.log 2>&1; then
+            cat fuzz_build.log
+            grep -iE 'CMake Error|error:|fatal error|undefined reference' fuzz_build.log | head -n 8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+          cat fuzz_build.log
+
+          ./build-fuzz/fuzz/fuzz_tls_parser evals/corpus/tls_parser -max_total_time=15 -rss_limit_mb=1024 -artifact_prefix=fuzz_crashes/
+          ./build-fuzz/fuzz/fuzz_der_cert evals/corpus/der_cert -max_total_time=15 -rss_limit_mb=1024 -artifact_prefix=fuzz_crashes/
+          ./build-fuzz/fuzz/fuzz_gzip_json evals/corpus/gzip_json -max_total_time=15 -rss_limit_mb=1024 -artifact_prefix=fuzz_crashes/
+
+      - name: Upload libFuzzer crash reproducers on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-reproducers
+          path: fuzz_crashes/
+          if-no-files-found: ignore

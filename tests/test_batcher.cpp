@@ -92,3 +92,89 @@ TEST(AsyncBatcherTest, CompressesBatchesAndSpoolsOnOutageThenReplays) {
 
     std::remove(db_path.c_str());
 }
+
+namespace {
+
+class PoisonAndAuthMockTransport final : public pqc::edge::ITransportClient {
+public:
+    std::atomic<int> calls{0};
+    std::mutex mu;
+    std::vector<std::string> seen_auth_headers;
+
+    pqc::edge::HttpResponse post_batch(
+        const std::string&,
+        const std::vector<uint8_t>&,
+        const std::map<std::string, std::string>& headers) override {
+        const int c = ++calls;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = headers.find("Authorization");
+            seen_auth_headers.push_back(it != headers.end() ? it->second : "");
+        }
+        if (c == 1) {
+            return {400, R"({"error":"bad request"})", "poison pill"};
+        }
+        if (c == 2) {
+            return {401, R"({"error":"expired"})", "unauthorized"};
+        }
+        pqc::BatchResponse resp;
+        resp.batch_id = "ok";
+        return {200, nlohmann::json(resp).dump(), ""};
+    }
+};
+
+}  // namespace
+
+TEST(AsyncBatcherTest, ClampsZeroBatchSizeDropsPoison400AndRefreshes401Token) {
+    const std::string db_path = "test_poison_spool.db";
+    const std::string tok_path = "test_iam_token.txt";
+    std::remove(db_path.c_str());
+    std::remove(tok_path.c_str());
+
+    {
+        FILE* f = std::fopen(tok_path.c_str(), "w");
+        ASSERT_NE(f, nullptr);
+        std::fputs("fresh-iam-token\n", f);
+        std::fclose(f);
+    }
+
+    pqc::edge::EdgeConfig cfg;
+    cfg.sensor_id = "clamp-test";
+    cfg.batch_size = 0;  // Must clamp to >= 1 instead of busy-spinning/deadlocking stop().
+    cfg.flush_interval_ms = 5;
+    cfg.max_retries = 1;
+    cfg.spool_db_path = db_path;
+    cfg.iam_identity_token = "stale-iam-token";
+    cfg.iam_token_file = tok_path;
+
+    auto mock = std::make_shared<PoisonAndAuthMockTransport>();
+    {
+        pqc::edge::AsyncBatcher batcher(cfg, mock);
+        batcher.start();
+
+        pqc::HandshakeArtifact poison;
+        poison.flow_id = "poison-1";
+        EXPECT_TRUE(batcher.enqueue(poison));
+
+        pqc::HandshakeArtifact second;
+        second.flow_id = "valid-2";
+        EXPECT_TRUE(batcher.enqueue(second));
+
+        batcher.stop();
+        // 400 poison pill must NOT go to SQLite spool; second batch refreshes token on 401 -> 200
+        EXPECT_EQ(batcher.spooled_batch_count(), 0u);
+        const auto m = batcher.metrics();
+        EXPECT_EQ(m.batches_spooled, 0u);
+        EXPECT_GE(m.batches_sent, 1u);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mock->mu);
+        ASSERT_GE(mock->seen_auth_headers.size(), 3u);
+        EXPECT_EQ(mock->seen_auth_headers[1], "Bearer stale-iam-token");
+        EXPECT_EQ(mock->seen_auth_headers[2], "Bearer fresh-iam-token");
+    }
+
+    std::remove(db_path.c_str());
+    std::remove(tok_path.c_str());
+}

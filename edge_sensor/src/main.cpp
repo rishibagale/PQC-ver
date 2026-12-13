@@ -4,12 +4,14 @@
 #include "edge/tcp_reassembler.hpp"
 
 #include <atomic>
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -17,6 +19,19 @@ std::atomic<bool> g_stop_requested{false};
 
 void handle_signal(int) {
     g_stop_requested.store(true, std::memory_order_relaxed);
+}
+
+uint32_t parse_positive_u32(std::string_view val, uint32_t min_val, const char* flag) {
+    uint32_t parsed = 0;
+    const char* begin = val.data();
+    const char* end = begin + val.size();
+    auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end || parsed < min_val) {
+        std::cerr << "Invalid value for " << flag << ": '" << val
+                  << "' (must be an integer >= " << min_val << ")\n";
+        std::exit(2);
+    }
+    return parsed;
 }
 
 void print_usage() {
@@ -30,10 +45,12 @@ void print_usage() {
         << "  --bpf <filter>          BPF capture filter (default: tcp port 443)\n"
         << "  --endpoint <url>        Cloud Run /v1/verify-batch URL\n"
         << "  --token <bearer>        Bearer / IAM Identity Token\n"
-        << "  --batch-size <n>        Batch flush size (default: 32)\n"
-        << "  --flush-ms <ms>         Batch interval ms (default: 2000)\n"
+        << "  --iam-token-file <path> File holding refreshable Cloud Run IAM token\n"
+        << "  --batch-size <n>        Batch flush size >= 1 (default: 32)\n"
+        << "  --flush-ms <ms>         Batch interval ms >= 20 (default: 2000)\n"
         << "  --spool-db <path>       SQLite dead-letter spool path (default: spool.db)\n"
         << "  --output <verdicts.jsonl> Append Cloud Run verdicts JSONL\n"
+        << "  --cbom-out <cbom.json>  Write aggregated CycloneDX 1.6 CBOM JSON\n"
         << "  --dry-run               Parse and batch locally without HTTP POST\n";
 }
 
@@ -44,6 +61,7 @@ int main(int argc, char** argv) {
     if (const char* ep = std::getenv("PQC_CLOUD_ENDPOINT")) cfg.cloud_endpoint = ep;
     if (const char* tok = std::getenv("PQC_BEARER_TOKEN")) cfg.bearer_token = tok;
     if (const char* iam = std::getenv("PQC_IAM_TOKEN")) cfg.iam_identity_token = iam;
+    if (const char* iam_f = std::getenv("PQC_IAM_TOKEN_FILE")) cfg.iam_token_file = iam_f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -69,14 +87,18 @@ int main(int argc, char** argv) {
             cfg.cloud_endpoint = need_val("--endpoint");
         } else if (arg == "--token") {
             cfg.bearer_token = need_val("--token");
+        } else if (arg == "--iam-token-file") {
+            cfg.iam_token_file = need_val("--iam-token-file");
         } else if (arg == "--batch-size") {
-            cfg.batch_size = static_cast<size_t>(std::stoul(need_val("--batch-size")));
+            cfg.batch_size = static_cast<size_t>(parse_positive_u32(need_val("--batch-size"), 1u, "--batch-size"));
         } else if (arg == "--flush-ms") {
-            cfg.flush_interval_ms = static_cast<uint32_t>(std::stoul(need_val("--flush-ms")));
+            cfg.flush_interval_ms = parse_positive_u32(need_val("--flush-ms"), 20u, "--flush-ms");
         } else if (arg == "--spool-db") {
             cfg.spool_db_path = need_val("--spool-db");
         } else if (arg == "--output") {
             cfg.output_jsonl_path = need_val("--output");
+        } else if (arg == "--cbom-out") {
+            cfg.cbom_output_path = need_val("--cbom-out");
         } else if (arg == "--dry-run") {
             cfg.dry_run_local_only = true;
         } else {
@@ -100,6 +122,7 @@ int main(int argc, char** argv) {
     if (!cfg.output_jsonl_path.empty()) {
         out_file.open(cfg.output_jsonl_path, std::ios::app);
     }
+    nlohmann::json merged_cbom;
 
     auto transport = std::make_shared<pqc::edge::CurlTransportClient>(cfg);
     pqc::edge::AsyncBatcher batcher(
@@ -107,7 +130,7 @@ int main(int argc, char** argv) {
         [&](const pqc::BatchResponse& resp) {
             std::lock_guard<std::mutex> lk(out_mu);
             for (const auto& v : resp.verdicts) {
-                std::string line = nlohmann::json(v).dump();
+                std::string line = pqc::safe_json_dump(nlohmann::json(v));
                 if (out_file.is_open()) {
                     out_file << line << "\n";
                 } else {
@@ -117,13 +140,32 @@ int main(int argc, char** argv) {
             if (out_file.is_open()) {
                 out_file.flush();
             }
+            if (!cfg.cbom_output_path.empty() && resp.cyclonedx_cbom.is_object() &&
+                !resp.cyclonedx_cbom.empty()) {
+                if (merged_cbom.is_null()) {
+                    merged_cbom = resp.cyclonedx_cbom;
+                } else {
+                    auto merge_arr = [&](const char* key) {
+                        if (resp.cyclonedx_cbom.contains(key) && resp.cyclonedx_cbom[key].is_array()) {
+                            if (!merged_cbom.contains(key) || !merged_cbom[key].is_array()) {
+                                merged_cbom[key] = nlohmann::json::array();
+                            }
+                            for (const auto& item : resp.cyclonedx_cbom[key]) {
+                                merged_cbom[key].push_back(item);
+                            }
+                        }
+                    };
+                    merge_arr("components");
+                    merge_arr("dependencies");
+                }
+            }
         });
     batcher.start();
 
     pqc::edge::TcpReassembler reassembler([&](pqc::HandshakeArtifact&& art) {
         if (cfg.dry_run_local_only) {
             std::lock_guard<std::mutex> lk(out_mu);
-            std::string line = nlohmann::json(art).dump();
+            std::string line = pqc::safe_json_dump(nlohmann::json(art));
             if (out_file.is_open()) {
                 out_file << line << "\n";
             } else {
@@ -144,11 +186,19 @@ int main(int argc, char** argv) {
         ok = pqc::edge::capture_live_interface(
             cfg.iface, cfg.bpf_filter,
             [&](const pqc::edge::PacketView& pv) { reassembler.ingest_packet(pv); },
-            g_stop_requested, err);
+            g_stop_requested, err,
+            [&](uint64_t now_us) { reassembler.flush_expired(now_us); });
     }
 
     reassembler.flush_all();
     batcher.stop();
+
+    if (!cfg.cbom_output_path.empty() && merged_cbom.is_object()) {
+        std::ofstream cbom_file(cfg.cbom_output_path, std::ios::trunc);
+        if (cbom_file.is_open()) {
+            cbom_file << merged_cbom.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
+        }
+    }
 
     if (!ok) {
         std::cerr << "Capture error: " << err << "\n";

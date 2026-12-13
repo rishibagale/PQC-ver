@@ -12,14 +12,18 @@ namespace pqc::worker {
 // Checks FIPS 203 ByteDecode_12 invariant: all 12-bit polynomial coefficients in t_hat < 3329.
 bool validate_fips203_ek_modulus(std::span<const uint8_t> ek, size_t kem_ek_len);
 
+// Validates classical / hybrid ECDH public keys (X25519/X448 small-order rejection, NIST P-256/P-384/P-521 curve checks).
+bool validate_ecdh_public_key(uint16_t group_id, std::span<const uint8_t> pk);
+
 class OqsVerifier {
 public:
-    OqsVerifier();
+    explicit OqsVerifier(bool enable_kem_encaps = false);
     ~OqsVerifier();
 
     OqsVerifier(const OqsVerifier&) = delete;
     OqsVerifier& operator=(const OqsVerifier&) = delete;
 
+    [[nodiscard]] bool kem_encaps_enabled() const noexcept { return enable_kem_encaps_; }
     std::string liboqs_version() const;
     bool avx2_supported() const;
     std::vector<std::string> enabled_kems() const;
@@ -39,6 +43,9 @@ public:
                                 std::span<const uint8_t> signature,
                                 std::span<const uint8_t> public_key,
                                 std::string& detail_out) const;
+
+private:
+    bool enable_kem_encaps_{false};
 };
 
 }  // namespace pqc::worker

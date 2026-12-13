@@ -72,15 +72,29 @@ TEST(OqsVerifierTest, VerifiesRealMlKem768AndMlDsa87Vectors) {
 
     art.certificate.source = "ACTIVE_SNI_PROBE";
     art.certificate.leaf_sig_oid = "2.16.840.1.101.3.4.3.19";
+    art.certificate.leaf_spki_oid = "2.16.840.1.101.3.4.3.19";
     art.certificate.tbs_cert_b64 = pqc::base64_encode(tbs);
     art.certificate.signature_b64 = pqc::base64_encode(signature);
     art.certificate.issuer_spki_b64 = pqc::base64_encode(pk);
 
-    auto res = verifier.verify_artifact(art);
+    auto passive_res = verifier.verify_artifact(art);
+    EXPECT_TRUE(passive_res.attempted);
+    EXPECT_TRUE(passive_res.kem_length_ok);
+    EXPECT_TRUE(passive_res.kem_modulus_ok);
+    EXPECT_FALSE(passive_res.kem_encaps_ok);
+    EXPECT_TRUE(passive_res.ecdh_attempted);
+    EXPECT_TRUE(passive_res.ecdh_key_ok);
+    EXPECT_TRUE(passive_res.sig_length_ok);
+    EXPECT_TRUE(passive_res.sig_verify_ok);
+
+    pqc::worker::OqsVerifier active_verifier(true);
+    auto res = active_verifier.verify_artifact(art);
     EXPECT_TRUE(res.attempted);
     EXPECT_TRUE(res.kem_length_ok);
     EXPECT_TRUE(res.kem_modulus_ok);
     EXPECT_TRUE(res.kem_encaps_ok);
+    EXPECT_TRUE(res.ecdh_attempted);
+    EXPECT_TRUE(res.ecdh_key_ok);
     EXPECT_TRUE(res.sig_length_ok);
     EXPECT_TRUE(res.sig_verify_ok);
 }
@@ -120,7 +134,7 @@ TEST(OqsVerifierTest, RejectsInvalidFips203ModulusAndCorruptedSignature) {
 }
 
 TEST(OqsVerifierTest, SixteenThreadsConcurrentVerificationSafe) {
-    pqc::worker::OqsVerifier verifier;
+    pqc::worker::OqsVerifier verifier(true);
     auto art = make_mlkem768_hybrid_artifact();
 
     std::vector<std::thread> threads;
@@ -129,7 +143,7 @@ TEST(OqsVerifierTest, SixteenThreadsConcurrentVerificationSafe) {
         threads.emplace_back([&]() {
             for (int iter = 0; iter < 5; ++iter) {
                 auto res = verifier.verify_artifact(art);
-                if (res.kem_length_ok && res.kem_modulus_ok && res.kem_encaps_ok) {
+                if (res.kem_length_ok && res.kem_modulus_ok && res.kem_encaps_ok && res.ecdh_key_ok) {
                     ++passed;
                 }
             }
@@ -137,4 +151,61 @@ TEST(OqsVerifierTest, SixteenThreadsConcurrentVerificationSafe) {
     }
     for (auto& th : threads) th.join();
     EXPECT_EQ(passed.load(), 80);
+}
+
+TEST(OqsVerifierTest, RejectsMissingServerKeyShareAndInvalidEcdhHalves) {
+    pqc::worker::OqsVerifier verifier;
+
+    // 1. ServerHello picks 0x11EC without an attached ServerHello key_share (bypass check)
+    {
+        auto art = make_mlkem768_hybrid_artifact();
+        art.server_hello->key_share.reset();
+        auto res = verifier.verify_artifact(art);
+        EXPECT_TRUE(res.attempted);
+        EXPECT_FALSE(res.kem_length_ok);
+    }
+
+    // 2. ClientHello absent with valid ServerHello clears stale kem_alg
+    {
+        auto art = make_mlkem768_hybrid_artifact();
+        art.client_hello.key_shares.clear();
+        auto res = verifier.verify_artifact(art);
+        EXPECT_FALSE(res.attempted);
+        EXPECT_TRUE(res.kem_alg.empty());
+    }
+
+    // 3. Valid ML-KEM-768 ek paired with all-zero small-order X25519 point
+    {
+        auto art = make_mlkem768_hybrid_artifact();
+        auto raw = pqc::base64_decode(art.client_hello.key_shares[0].key_exchange_b64).value();
+        std::fill(raw.begin() + 1184, raw.end(), 0x00);
+        art.client_hello.key_shares[0].key_exchange_b64 = pqc::base64_encode(raw);
+        auto res = verifier.verify_artifact(art);
+        EXPECT_TRUE(res.kem_modulus_ok);
+        EXPECT_TRUE(res.ecdh_attempted);
+        EXPECT_FALSE(res.ecdh_key_ok);
+    }
+
+    // 4. SecP256r1MLKEM768 with off-curve SEC1 point (0x04 || 0x01 * 64)
+    {
+        std::unique_ptr<OQS_KEM, decltype(&OQS_KEM_free)> kem(
+            OQS_KEM_new(OQS_KEM_alg_ml_kem_768), OQS_KEM_free);
+        std::vector<uint8_t> ek(kem->length_public_key);
+        std::vector<uint8_t> dk(kem->length_secret_key);
+        ASSERT_EQ(OQS_KEM_keypair(kem.get(), ek.data(), dk.data()), OQS_SUCCESS);
+
+        std::vector<uint8_t> ch_kx(65, 0x01);
+        ch_kx[0] = 0x04;
+        ch_kx.insert(ch_kx.end(), ek.begin(), ek.end());
+
+        pqc::HandshakeArtifact art;
+        art.flow_id = "bad-p256";
+        art.client_hello.supported_groups = {0x11EB};
+        art.client_hello.key_shares.push_back(
+            {0x11EB, "SecP256r1MLKEM768", ch_kx.size(), pqc::base64_encode(ch_kx)});
+        auto res = verifier.verify_artifact(art);
+        EXPECT_TRUE(res.kem_modulus_ok);
+        EXPECT_TRUE(res.ecdh_attempted);
+        EXPECT_FALSE(res.ecdh_key_ok);
+    }
 }

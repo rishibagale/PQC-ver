@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <tuple>
 
@@ -19,7 +22,13 @@ std::once_flag g_curl_init_flag;
 
 size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
+    if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) {
+        return 0;
+    }
     const size_t total = size * nmemb;
+    if (out->size() + total > pqc::kMaxBatchDecompressedBytes) {
+        return 0;  // Abort transfer before unbounded memory growth on hostile responses.
+    }
     out->append(ptr, total);
     return total;
 }
@@ -100,6 +109,8 @@ AsyncBatcher::AsyncBatcher(EdgeConfig cfg,
     : cfg_(std::move(cfg)),
       transport_(std::move(transport)),
       on_response_(std::move(on_response)) {
+    cfg_.batch_size = std::max<size_t>(1, cfg_.batch_size);
+    cfg_.flush_interval_ms = std::max<uint32_t>(20u, cfg_.flush_interval_ms);
     init_spool_db();
 }
 
@@ -247,7 +258,8 @@ void AsyncBatcher::drain_spool_step() {
     }
 
     for (const auto& [row_id, batch_id, payload] : rows) {
-        if (!send_raw_json(batch_id, payload)) {
+        const SendOutcome outcome = send_raw_json(batch_id, payload);
+        if (outcome == SendOutcome::RetrySpool) {
             break;
         }
         std::lock_guard<std::mutex> lk(spool_mu_);
@@ -255,7 +267,7 @@ void AsyncBatcher::drain_spool_step() {
             sqlite3_stmt* del = nullptr;
             if (sqlite3_prepare_v2(db_, "DELETE FROM pending_batches WHERE id = ?;", -1, &del, nullptr) == SQLITE_OK) {
                 sqlite3_bind_int64(del, 1, row_id);
-                if (sqlite3_step(del) == SQLITE_DONE) {
+                if (sqlite3_step(del) == SQLITE_DONE && outcome == SendOutcome::Sent) {
                     ++batches_replayed_;
                 }
                 sqlite3_finalize(del);
@@ -264,9 +276,32 @@ void AsyncBatcher::drain_spool_step() {
     }
 }
 
-bool AsyncBatcher::send_raw_json(const std::string& batch_id, const std::string& json_payload) {
+bool AsyncBatcher::try_refresh_iam_token() {
+    if (!cfg_.iam_token_file.empty()) {
+        std::ifstream ifs(cfg_.iam_token_file);
+        std::string fresh;
+        if (ifs && std::getline(ifs, fresh)) {
+            while (!fresh.empty() && (fresh.back() == '\r' || fresh.back() == '\n' || fresh.back() == ' ')) {
+                fresh.pop_back();
+            }
+            if (!fresh.empty() && fresh != cfg_.iam_identity_token) {
+                cfg_.iam_identity_token = std::move(fresh);
+                return true;
+            }
+        }
+    }
+    if (const char* env_tok = std::getenv("PQC_IAM_TOKEN")) {
+        if (*env_tok != '\0' && cfg_.iam_identity_token != env_tok) {
+            cfg_.iam_identity_token = env_tok;
+            return true;
+        }
+    }
+    return false;
+}
+
+SendOutcome AsyncBatcher::send_raw_json(const std::string& batch_id, const std::string& json_payload) {
     (void)batch_id;
-    if (!transport_) return false;
+    if (!transport_) return SendOutcome::RetrySpool;
 
     std::vector<uint8_t> body;
     std::map<std::string, std::string> headers;
@@ -275,20 +310,28 @@ bool AsyncBatcher::send_raw_json(const std::string& batch_id, const std::string&
     if (cfg_.enable_gzip) {
         auto gz = gzip_compress(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(json_payload.data()), json_payload.size()));
-        if (!gz.has_value()) return false;
+        if (!gz.has_value()) return SendOutcome::PermanentDrop;
         body = std::move(*gz);
         headers["Content-Encoding"] = "gzip";
     } else {
         body.assign(json_payload.begin(), json_payload.end());
     }
 
-    if (!cfg_.iam_identity_token.empty()) {
-        headers["Authorization"] = "Bearer " + cfg_.iam_identity_token;
-    } else if (!cfg_.bearer_token.empty()) {
-        headers["Authorization"] = "Bearer " + cfg_.bearer_token;
+    auto apply_auth_header = [&]() {
+        if (!cfg_.iam_identity_token.empty()) {
+            headers["Authorization"] = "Bearer " + cfg_.iam_identity_token;
+        } else if (!cfg_.bearer_token.empty()) {
+            headers["Authorization"] = "Bearer " + cfg_.bearer_token;
+        }
+    };
+    apply_auth_header();
+
+    HttpResponse resp = transport_->post_batch(cfg_.cloud_endpoint, body, headers);
+    if ((resp.status_code == 401 || resp.status_code == 403) && try_refresh_iam_token()) {
+        apply_auth_header();
+        resp = transport_->post_batch(cfg_.cloud_endpoint, body, headers);
     }
 
-    const HttpResponse resp = transport_->post_batch(cfg_.cloud_endpoint, body, headers);
     if (resp.status_code >= 200 && resp.status_code < 300) {
         ++batches_sent_;
         if (!resp.body.empty()) {
@@ -302,24 +345,32 @@ bool AsyncBatcher::send_raw_json(const std::string& batch_id, const std::string&
                 std::cerr << "[pqc_edge] BatchResponse parse error: " << e.what() << "\n";
             }
         }
-        return true;
+        return SendOutcome::Sent;
     }
     std::cerr << "[pqc_edge] Batch POST failed: status=" << resp.status_code
               << " err=" << resp.error << "\n";
-    return false;
+    if (resp.status_code == 400 || resp.status_code == 413 ||
+        resp.status_code == 415 || resp.status_code == 422) {
+        return SendOutcome::PermanentDrop;
+    }
+    return SendOutcome::RetrySpool;
 }
 
 bool AsyncBatcher::send_with_retries(const BatchRequest& req) {
-    const std::string json_payload = nlohmann::json(req).dump();
+    const std::string json_payload = pqc::safe_json_dump(nlohmann::json(req));
     if (cfg_.dry_run_local_only) {
         ++batches_sent_;
         return true;
     }
 
     for (uint32_t attempt = 0; attempt <= cfg_.max_retries; ++attempt) {
-        if (send_raw_json(req.batch_id, json_payload)) {
+        const SendOutcome outcome = send_raw_json(req.batch_id, json_payload);
+        if (outcome == SendOutcome::Sent) {
             drain_spool_step();
             return true;
+        }
+        if (outcome == SendOutcome::PermanentDrop) {
+            return false;
         }
         if (attempt < cfg_.max_retries) {
             const uint32_t delay_ms = (100u << std::min(attempt, 5u)) +

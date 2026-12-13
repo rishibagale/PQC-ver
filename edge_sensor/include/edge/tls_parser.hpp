@@ -22,6 +22,7 @@ struct TlsStreamParseResult {
     size_t bytes_consumed{};
     bool saw_application_data{false};
     bool parse_error{false};
+    bool saw_tls_record_header{false};
     std::vector<ParsedHandshakeMsg> messages;
 };
 

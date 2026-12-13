@@ -88,6 +88,14 @@ TEST(LoopbackIntegrationTest, CurlTransportAndWorkerGzipRoundTripAndAuth) {
         pqc::edge::AsyncBatcher batcher(ecfg, transport, [&](const pqc::BatchResponse& resp) {
             std::lock_guard<std::mutex> lk(mu);
             EXPECT_TRUE(resp.cyclonedx_cbom.contains("components"));
+            for (const auto& comp : resp.cyclonedx_cbom.at("components")) {
+                if (comp.at("cryptoProperties").at("assetType") == "protocol") {
+                    const auto& cs = comp.at("cryptoProperties").at("protocolProperties").at("cipherSuites").at(0);
+                    if (cs.contains("algorithms") && !cs.at("algorithms").empty()) {
+                        EXPECT_TRUE(cs.at("algorithms").at(0).is_string());
+                    }
+                }
+            }
             for (const auto& v : resp.verdicts) {
                 tiers[v.flow_id] = v.posture_tier;
             }

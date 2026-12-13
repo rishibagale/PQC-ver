@@ -25,6 +25,12 @@ struct HttpResponse {
     std::string error;
 };
 
+enum class SendOutcome {
+    Sent,
+    PermanentDrop,
+    RetrySpool
+};
+
 class ITransportClient {
 public:
     virtual ~ITransportClient() = default;
@@ -81,7 +87,8 @@ public:
 private:
     void worker_loop(std::stop_token stoken);
     bool send_with_retries(const BatchRequest& req);
-    bool send_raw_json(const std::string& batch_id, const std::string& json_payload);
+    SendOutcome send_raw_json(const std::string& batch_id, const std::string& json_payload);
+    bool try_refresh_iam_token();
     void init_spool_db();
     void close_spool_db();
     void save_to_spool(const std::string& batch_id, const std::string& json_payload);

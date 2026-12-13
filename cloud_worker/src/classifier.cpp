@@ -1,6 +1,7 @@
 #include "worker/classifier.hpp"
 #include "pqc/constants.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <unordered_set>
@@ -51,8 +52,14 @@ PostureVerdict classify_handshake(const HandshakeArtifact& artifact,
     v.oqs_validation = oqs_val;
 
     const bool ch_pqc = client_offered_pqc(artifact.client_hello);
+    v.client_offered_pqc = ch_pqc;
 
     if (!artifact.server_hello.has_value()) {
+        if (artifact.pqc_retry_fallback) {
+            v.downgrade_detected = true;
+            v.downgrade_reason =
+                "Prior PQC handshake failed without ServerHello and client retried classical-only";
+        }
         v.posture_tier = ch_pqc ? "CLIENT_OFFER_PQC_NO_SERVERHELLO" : "CLIENT_OFFER_CLASSICAL_ONLY";
         v.quantum_status = ch_pqc ? "unknown" : "vulnerable";
         v.harvest_now_decrypt_later = "unknown";
@@ -75,17 +82,18 @@ PostureVerdict classify_handshake(const HandshakeArtifact& artifact,
         group_spec = lookup_named_group(*sh.selected_group);
     }
 
-    // 1. Downgrade checks (RFC 8446 DOWNGRD sentinel, HRR PQC drop, classical fallback)
+    // 1. Downgrade checks: only fire on explicit downgrade signals (RFC 8446 sentinel, HRR strip,
+    // or cross-flow PQC failure -> classical retry) rather than ordinary non-PQC servers.
     if (sh.downgrade_sentinel != "NONE") {
         v.downgrade_detected = true;
         v.downgrade_reason = "RFC 8446 ServerHello.random downgrade sentinel (" + sh.downgrade_sentinel + ")";
     } else if (artifact.hrr_dropped_pqc) {
         v.downgrade_detected = true;
         v.downgrade_reason = "HelloRetryRequest rejected client PQC key share in favor of classical group";
-    } else if (ch_pqc && (ver <= kTlsVersion12 ||
-                          (group_spec.has_value() && group_spec->category == NamedGroupCategory::Classical))) {
+    } else if (artifact.pqc_retry_fallback) {
         v.downgrade_detected = true;
-        v.downgrade_reason = "Client offered PQC/hybrid key exchange but server negotiated classical TLS/group";
+        v.downgrade_reason =
+            "PQC-offering handshake failed without ServerHello and client immediately fell back to classical";
     }
 
     if (v.downgrade_detected) {
@@ -97,17 +105,18 @@ PostureVerdict classify_handshake(const HandshakeArtifact& artifact,
         return v;
     }
 
-    // 2. Cryptographic math validation failures from liboqs
+    // 2. Cryptographic math & curve validation failures
+    const bool ecdh_failed = oqs_val.ecdh_attempted && !oqs_val.ecdh_key_ok;
     const bool kem_failed = !oqs_val.kem_alg.empty() && oqs_val.attempted &&
-                            (!oqs_val.kem_length_ok || !oqs_val.kem_modulus_ok || !oqs_val.kem_encaps_ok);
+                            (!oqs_val.kem_length_ok || !oqs_val.kem_modulus_ok);
     const bool sig_failed = !oqs_val.sig_alg.empty() && oqs_val.attempted &&
                             (!oqs_val.sig_length_ok || !oqs_val.sig_verify_ok);
-    if (kem_failed || sig_failed) {
+    if (ecdh_failed || kem_failed || sig_failed) {
         v.posture_tier = "CRYPTO_VALIDATION_FAILED";
         v.quantum_status = "unknown";
         v.harvest_now_decrypt_later = "yes";
         v.recommendations.emplace_back(
-            "PQC wire payload failed liboqs/FIPS 203/204 validation: " + oqs_val.detail);
+            "PQC/ECDH wire payload failed validation: " + oqs_val.detail);
         return v;
     }
 
@@ -118,8 +127,10 @@ PostureVerdict classify_handshake(const HandshakeArtifact& artifact,
             v.harvest_now_decrypt_later = "no";
             if (group_spec->id == 0x0202 && ver == kTlsVersion13 &&
                 sh.cipher_suite == kCipherAes256GcmSha384) {
-                const bool mldsa87_ok = (artifact.certificate.leaf_sig_oid == "2.16.840.1.101.3.4.3.19" &&
-                                         oqs_val.sig_verify_ok);
+                const bool mldsa87_ok =
+                    (artifact.certificate.leaf_sig_oid == "2.16.840.1.101.3.4.3.19" &&
+                     artifact.certificate.leaf_spki_oid == "2.16.840.1.101.3.4.3.19" &&
+                     oqs_val.sig_verify_ok);
                 if (mldsa87_ok) {
                     v.posture_tier = "CNSA_2_0_COMPLIANT";
                     v.cnsa_2_0_compliant = true;
@@ -129,12 +140,12 @@ PostureVerdict classify_handshake(const HandshakeArtifact& artifact,
                     v.recommendations.emplace_back(
                         "KEM and AES-256-GCM-SHA384 satisfy CNSA 2.0, but TLS 1.3 encrypted Certificate; verify ML-DSA-87 cert via SSLKEYLOG or active SNI probe.");
                 } else {
-                    v.posture_tier = "HYBRID_PQC_READY";
+                    v.posture_tier = "PQC_KEM_READY";
                     v.recommendations.emplace_back(
-                        "Upgrade X.509 certificate signature to ML-DSA-87 (2.16.840.1.101.3.4.3.19) for full CNSA 2.0 compliance.");
+                        "Upgrade X.509 certificate signature and SPKI key to ML-DSA-87 (2.16.840.1.101.3.4.3.19) for full CNSA 2.0 compliance.");
                 }
             } else {
-                v.posture_tier = "HYBRID_PQC_READY";
+                v.posture_tier = "PQC_KEM_READY";
                 if (sh.cipher_suite != kCipherAes256GcmSha384) {
                     v.recommendations.emplace_back(
                         "Switch cipher suite to TLS_AES_256_GCM_SHA384 (0x1302) for CNSA 2.0 alignment.");
@@ -190,16 +201,19 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
     std::unordered_set<std::string> seen_alg_refs;
 
     auto ensure_algo = [&](const std::string& ref, const std::string& name,
-                           const std::string& primitive, const std::string& family,
+                           const std::string& primitive, const std::string& param_set,
                            int nist_level, const std::string& oid) {
         if (!seen_alg_refs.insert(ref).second) return;
+        nlohmann::json alg_props = {
+            {"primitive", primitive},
+            {"nistQuantumSecurityLevel", std::clamp(nist_level, 0, 6)},
+        };
+        if (!param_set.empty()) {
+            alg_props["parameterSetIdentifier"] = param_set;
+        }
         nlohmann::json cp = {
             {"assetType", "algorithm"},
-            {"algorithmProperties", {
-                {"primitive", primitive},
-                {"algorithmFamily", family},
-                {"nistQuantumSecurityLevel", nist_level},
-            }},
+            {"algorithmProperties", alg_props},
         };
         if (!oid.empty()) cp["oid"] = oid;
         components.push_back({
@@ -221,9 +235,11 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
             const std::string alg_ref = "crypto-kem-" + alg_name;
             const int q_level = spec ? spec->nist_quantum_level : 0;
             const std::string oid = spec ? std::string(spec->oid) : std::string{};
-            ensure_algo(alg_ref, alg_name, "kem",
-                        spec && !spec->kem_alg.empty() ? std::string(spec->kem_alg) : alg_name,
-                        q_level, oid);
+            const std::string primitive =
+                (spec && !spec->kem_alg.empty()) ? "kem" : "key-agree";
+            const std::string param_set =
+                (spec && !spec->kem_alg.empty()) ? std::string(spec->kem_alg) : alg_name;
+            ensure_algo(alg_ref, alg_name, primitive, param_set, q_level, oid);
             flow_deps.push_back(alg_ref);
         }
 
@@ -237,35 +253,41 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
             flow_deps.push_back(sig_ref);
         }
 
-        nlohmann::json algo_refs_json = nlohmann::json::array();
-        for (const auto& d : flow_deps) {
-            algo_refs_json.push_back({{"ref", d}});
-        }
-
         const std::string endpoint = v.sni.empty() ? (v.dst_ip + ":" + std::to_string(v.dst_port)) : v.sni;
+        nlohmann::json proto_props = {
+            {"type", "tls"},
+        };
+        if (!v.negotiated_tls_version.empty()) {
+            proto_props["version"] = v.negotiated_tls_version;
+        }
+        if (!v.negotiated_cipher_suite.empty()) {
+            nlohmann::json cs_obj = {
+                {"name", v.negotiated_cipher_suite},
+            };
+            if (!flow_deps.empty()) {
+                cs_obj["algorithms"] = flow_deps;
+            }
+            proto_props["cipherSuites"] = nlohmann::json::array({cs_obj});
+        }
+        const std::string proto_label = v.negotiated_tls_version.empty()
+                                            ? ("TLS Handshake Probe (" + endpoint + ")")
+                                            : (v.negotiated_tls_version + " (" + endpoint + ")");
+
         components.push_back({
             {"type", "cryptographic-asset"},
             {"bom-ref", proto_ref},
-            {"name", "TLS " + v.negotiated_tls_version + " (" + endpoint + ")"},
+            {"name", proto_label},
             {"cryptoProperties", {
                 {"assetType", "protocol"},
-                {"protocolProperties", {
-                    {"type", "tls"},
-                    {"version", v.negotiated_tls_version},
-                    {"cipherSuites", nlohmann::json::array({
-                        {
-                            {"name", v.negotiated_cipher_suite},
-                            {"algorithms", algo_refs_json},
-                        },
-                    })},
-                }},
+                {"protocolProperties", proto_props},
             }},
         });
 
-        deps.push_back({
-            {"ref", proto_ref},
-            {"dependsOn", flow_deps},
-        });
+        nlohmann::json dep_entry = {{"ref", proto_ref}};
+        if (!flow_deps.empty()) {
+            dep_entry["dependsOn"] = flow_deps;
+        }
+        deps.push_back(dep_entry);
     }
 
     (void)batch_id;

@@ -1,6 +1,7 @@
 #include "edge/pcap_reader.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -117,7 +118,8 @@ bool capture_live_interface(const std::string& iface,
                             const std::string& bpf_filter,
                             const PacketCallback& on_packet,
                             std::atomic<bool>& stop_flag,
-                            std::string& error_out) {
+                            std::string& error_out,
+                            const IdleTickCallback& on_idle_tick) {
 #ifdef PQC_HAS_LIBPCAP
     char errbuf[PCAP_ERRBUF_SIZE]{};
     pcap_t* handle = pcap_open_live(iface.c_str(), 65535, 1, 200, errbuf);
@@ -143,12 +145,22 @@ bool capture_live_interface(const std::string& iface,
     }
 
     LiveDispatchCtx ctx{&on_packet, static_cast<uint32_t>(pcap_datalink(handle))};
+    auto last_tick = std::chrono::steady_clock::now();
     while (!stop_flag.load(std::memory_order_relaxed)) {
         const int rc = pcap_dispatch(handle, 64, pcap_packet_handler, reinterpret_cast<u_char*>(&ctx));
         if (rc == -1) {
             error_out = std::string("pcap_dispatch error: ") + pcap_geterr(handle);
             pcap_close(handle);
             return false;
+        }
+        const auto now_steady = std::chrono::steady_clock::now();
+        if (on_idle_tick && (rc == 0 || now_steady - last_tick >= std::chrono::milliseconds(500))) {
+            last_tick = now_steady;
+            const auto now_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+            on_idle_tick(now_us);
         }
     }
     pcap_close(handle);
@@ -158,6 +170,7 @@ bool capture_live_interface(const std::string& iface,
     (void)bpf_filter;
     (void)on_packet;
     (void)stop_flag;
+    (void)on_idle_tick;
     error_out = "Live capture unavailable: binary built without PQC_ENABLE_LIBPCAP=ON (use --pcap for offline mode)";
     return false;
 #endif

@@ -14,10 +14,12 @@ struct EdgeConfig {
     std::string cloud_endpoint{"http://127.0.0.1:8080/v1/verify-batch"};
     std::string bearer_token;
     std::string iam_identity_token;
+    std::string iam_token_file;
     std::string client_cert_path;
     std::string client_key_path;
     std::string ca_cert_path;
     std::string output_jsonl_path;
+    std::string cbom_output_path;
     std::string spool_db_path{"spool.db"};
     size_t batch_size{32};
     uint32_t flush_interval_ms{2000};

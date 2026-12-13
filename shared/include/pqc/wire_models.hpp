@@ -60,6 +60,7 @@ struct HandshakeArtifact {
     CertificateMeta certificate;
     bool had_hello_retry_request{false};
     bool hrr_dropped_pqc{false};
+    bool pqc_retry_fallback{false};
 };
 
 struct BatchRequest {
@@ -74,6 +75,8 @@ struct OqsValidationResult {
     bool kem_length_ok{false};
     bool kem_modulus_ok{false};
     bool kem_encaps_ok{false};
+    bool ecdh_attempted{false};
+    bool ecdh_key_ok{false};
     std::string sig_alg;
     bool sig_length_ok{false};
     bool sig_verify_ok{false};
@@ -88,6 +91,7 @@ struct PostureVerdict {
     std::string posture_tier;
     std::string quantum_status;  // post_quantum | hybrid | vulnerable | unknown
     std::string harvest_now_decrypt_later;  // yes | no | unknown
+    bool client_offered_pqc{false};
     bool cnsa_2_0_compliant{false};
     bool downgrade_detected{false};
     std::string downgrade_reason;
@@ -134,5 +138,7 @@ void from_json(const nlohmann::json& j, PostureVerdict& v);
 
 void to_json(nlohmann::json& j, const BatchResponse& v);
 void from_json(const nlohmann::json& j, BatchResponse& v);
+
+[[nodiscard]] std::string safe_json_dump(const nlohmann::json& j);
 
 }  // namespace pqc
