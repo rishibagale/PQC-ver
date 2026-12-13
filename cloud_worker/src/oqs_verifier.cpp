@@ -2,7 +2,13 @@
 #include "pqc/constants.hpp"
 
 #include <oqs/oqs.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/param_build.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -83,7 +89,124 @@ std::optional<uint16_t> pick_target_group(const HandshakeArtifact& art) {
             return ks.group_id;
         }
     }
+    if (!art.client_hello.key_shares.empty()) {
+        return art.client_hello.key_shares.front().group_id;
+    }
     return std::nullopt;
+}
+
+struct EcdhSliceSpec {
+    uint16_t ecdh_group{};
+    size_t client_offset{};
+    size_t server_offset{};
+    size_t key_len{};
+};
+
+std::optional<EcdhSliceSpec> ecdh_slice_for_group(uint16_t group_id) {
+    switch (group_id) {
+        case 0x11EC: return EcdhSliceSpec{0x001Du, 1184u, 1088u, 32u};  // X25519MLKEM768
+        case 0x11EB: return EcdhSliceSpec{0x0017u, 0u, 0u, 65u};        // SecP256r1MLKEM768
+        case 0x11ED: return EcdhSliceSpec{0x0018u, 0u, 0u, 97u};        // SecP384r1MLKEM1024
+        case 0x6399: return EcdhSliceSpec{0x001Du, 0u, 0u, 32u};        // X25519Kyber768Draft00
+        case 0x001D: return EcdhSliceSpec{0x001Du, 0u, 0u, 32u};        // x25519
+        case 0x001E: return EcdhSliceSpec{0x001Eu, 0u, 0u, 56u};        // x448
+        case 0x0017: return EcdhSliceSpec{0x0017u, 0u, 0u, 65u};        // secp256r1
+        case 0x0018: return EcdhSliceSpec{0x0018u, 0u, 0u, 97u};        // secp384r1
+        case 0x0019: return EcdhSliceSpec{0x0019u, 0u, 0u, 133u};       // secp521r1
+        default: return std::nullopt;
+    }
+}
+
+struct EvpPkeyDeleter {
+    void operator()(EVP_PKEY* p) const noexcept { EVP_PKEY_free(p); }
+};
+struct EvpPkeyCtxDeleter {
+    void operator()(EVP_PKEY_CTX* p) const noexcept { EVP_PKEY_CTX_free(p); }
+};
+struct OsslParamBldDeleter {
+    void operator()(OSSL_PARAM_BLD* p) const noexcept { OSSL_PARAM_BLD_free(p); }
+};
+struct OsslParamDeleter {
+    void operator()(OSSL_PARAM* p) const noexcept { OSSL_PARAM_free(p); }
+};
+
+bool validate_montgomery_pk(int evp_type, size_t key_len, std::span<const uint8_t> pk) {
+    if (pk.size() != key_len) return false;
+    bool all_zero = true;
+    for (size_t i = 0; i < key_len; ++i) {
+        const uint8_t byte_val = (evp_type == EVP_PKEY_X25519 && i == key_len - 1)
+                                     ? static_cast<uint8_t>(pk[i] & 0x7Fu)
+                                     : pk[i];
+        if (byte_val != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) return false;
+
+    std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> peer(
+        EVP_PKEY_new_raw_public_key(evp_type, nullptr, pk.data(), pk.size()));
+    if (!peer) return false;
+
+    // Derive with a deterministic cofactor-cleared scalar (divisible by 8): any small-order point
+    // yields an all-zero shared secret, which OpenSSL rejects under RFC 7748 section 6.1.
+    std::array<uint8_t, 56> scalar{};
+    for (size_t i = 0; i < key_len; ++i) {
+        scalar[i] = static_cast<uint8_t>(0x21u + i);
+    }
+    if (evp_type == EVP_PKEY_X25519) {
+        scalar[0] &= 248u;
+        scalar[31] = static_cast<uint8_t>((scalar[31] & 127u) | 64u);
+    } else {
+        scalar[0] &= 252u;
+        scalar[55] |= 0x80u;
+    }
+
+    std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> priv(
+        EVP_PKEY_new_raw_private_key(evp_type, nullptr, scalar.data(), key_len));
+    OQS_MEM_cleanse(scalar.data(), scalar.size());
+    if (!priv) return false;
+
+    std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter> ctx(EVP_PKEY_CTX_new(priv.get(), nullptr));
+    if (!ctx || EVP_PKEY_derive_init(ctx.get()) <= 0 ||
+        EVP_PKEY_derive_set_peer(ctx.get(), peer.get()) <= 0) {
+        return false;
+    }
+
+    std::array<uint8_t, 56> shared{};
+    size_t shared_len = key_len;
+    const int rc = EVP_PKEY_derive(ctx.get(), shared.data(), &shared_len);
+    const bool non_zero_ss = std::any_of(shared.begin(), shared.begin() + static_cast<ptrdiff_t>(key_len),
+                                         [](uint8_t b) { return b != 0; });
+    OQS_MEM_cleanse(shared.data(), shared.size());
+    return rc == 1 && shared_len == key_len && non_zero_ss;
+}
+
+bool validate_nist_ec_pk(const char* curve_name, size_t expected_len, std::span<const uint8_t> pk) {
+    if (pk.size() != expected_len || pk.empty() || pk[0] != 0x04u) return false;
+
+    std::unique_ptr<OSSL_PARAM_BLD, OsslParamBldDeleter> bld(OSSL_PARAM_BLD_new());
+    if (!bld) return false;
+    if (!OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, curve_name, 0) ||
+        !OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, pk.data(), pk.size())) {
+        return false;
+    }
+    std::unique_ptr<OSSL_PARAM, OsslParamDeleter> params(OSSL_PARAM_BLD_to_param(bld.get()));
+    if (!params) return false;
+
+    std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter> from_ctx(
+        EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr));
+    if (!from_ctx || EVP_PKEY_fromdata_init(from_ctx.get()) <= 0) return false;
+
+    EVP_PKEY* raw_pkey = nullptr;
+    if (EVP_PKEY_fromdata(from_ctx.get(), &raw_pkey, EVP_PKEY_PUBLIC_KEY, params.get()) <= 0) {
+        return false;
+    }
+    std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> pkey(raw_pkey);
+
+    std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter> chk_ctx(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, pkey.get(), nullptr));
+    return chk_ctx && EVP_PKEY_public_check(chk_ctx.get()) == 1;
 }
 
 }  // namespace
@@ -107,7 +230,18 @@ bool validate_fips203_ek_modulus(std::span<const uint8_t> ek, size_t kem_ek_len)
     return true;
 }
 
-OqsVerifier::OqsVerifier() {
+bool validate_ecdh_public_key(uint16_t group_id, std::span<const uint8_t> pk) {
+    switch (group_id) {
+        case 0x001Du: return validate_montgomery_pk(EVP_PKEY_X25519, 32u, pk);
+        case 0x001Eu: return validate_montgomery_pk(EVP_PKEY_X448, 56u, pk);
+        case 0x0017u: return validate_nist_ec_pk("prime256v1", 65u, pk);
+        case 0x0018u: return validate_nist_ec_pk("secp384r1", 97u, pk);
+        case 0x0019u: return validate_nist_ec_pk("secp521r1", 133u, pk);
+        default: return false;
+    }
+}
+
+OqsVerifier::OqsVerifier(bool enable_kem_encaps) : enable_kem_encaps_(enable_kem_encaps) {
     std::call_once(g_oqs_init_once, []() { OQS_init(); });
 }
 
@@ -207,15 +341,37 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
 
     if (auto group_opt = pick_target_group(artifact)) {
         auto spec = lookup_named_group(*group_opt);
+        const auto ecdh_spec = ecdh_slice_for_group(*group_opt);
+
+        auto validate_server_ecdh = [&](const EcdhSliceSpec& es) -> bool {
+            if (!artifact.server_hello.has_value() || !artifact.server_hello->key_share.has_value() ||
+                artifact.server_hello->key_share->group_id != *group_opt ||
+                artifact.server_hello->key_share->key_exchange_b64.empty()) {
+                return true;
+            }
+            auto sh_raw = base64_decode(artifact.server_hello->key_share->key_exchange_b64);
+            if (!sh_raw.has_value() || es.server_offset + es.key_len > sh_raw->size()) {
+                return false;
+            }
+            return validate_ecdh_public_key(
+                es.ecdh_group, std::span<const uint8_t>(*sh_raw).subspan(es.server_offset, es.key_len));
+        };
+
         if (spec.has_value() && !spec->kem_alg.empty()) {
             res.attempted = true;
             res.kem_alg = std::string(spec->kem_alg);
 
             bool server_len_ok = true;
             if (artifact.server_hello.has_value() &&
-                artifact.server_hello->key_share.has_value() &&
-                artifact.server_hello->key_share->group_id == *group_opt) {
-                server_len_ok = (artifact.server_hello->key_share->byte_length == spec->server_kx_len);
+                !artifact.server_hello->is_hello_retry_request &&
+                artifact.server_hello->selected_group == *group_opt) {
+                if (!artifact.server_hello->key_share.has_value() ||
+                    artifact.server_hello->key_share->group_id != *group_opt) {
+                    server_len_ok = false;
+                } else {
+                    server_len_ok =
+                        (artifact.server_hello->key_share->byte_length == spec->server_kx_len);
+                }
             }
 
             const KeyShareEntry* ch_share = find_pqc_client_share(artifact.client_hello, *group_opt);
@@ -223,9 +379,11 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
                 res.kem_length_ok = server_len_ok;
                 if (server_len_ok) {
                     res.attempted = false;
+                    res.kem_alg.clear();
                     res.detail = "Server PQC key_share length valid; ClientHello key_share absent";
                 } else {
-                    res.detail = "ServerHello PQC key_share byte length mismatch";
+                    res.kem_length_ok = false;
+                    res.detail = "ServerHello PQC key_share missing or byte length mismatch";
                 }
             } else {
                 auto raw_opt = base64_decode(ch_share->key_exchange_b64);
@@ -240,8 +398,51 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
                     if (!res.kem_modulus_ok) {
                         res.detail = "FIPS 203 ByteDecode_12 modulus check failed (coeff >= 3329)";
                     } else {
-                        res.kem_encaps_ok = verify_mlkem_encaps(res.kem_alg, ek_span, res.detail);
+                        bool ecdh_ok = true;
+                        if (ecdh_spec.has_value()) {
+                            res.ecdh_attempted = true;
+                            if (ecdh_spec->client_offset + ecdh_spec->key_len > raw_opt->size()) {
+                                ecdh_ok = false;
+                            } else {
+                                auto ch_ecdh = std::span<const uint8_t>(*raw_opt).subspan(
+                                    ecdh_spec->client_offset, ecdh_spec->key_len);
+                                ecdh_ok = validate_ecdh_public_key(ecdh_spec->ecdh_group, ch_ecdh) &&
+                                          validate_server_ecdh(*ecdh_spec);
+                            }
+                            res.ecdh_key_ok = ecdh_ok;
+                        }
+
+                        if (!ecdh_ok) {
+                            res.detail = "Hybrid classical ECDH public key failed curve/small-order validation";
+                        } else if (enable_kem_encaps_) {
+                            res.kem_encaps_ok = verify_mlkem_encaps(res.kem_alg, ek_span, res.detail);
+                        } else {
+                            res.detail = "FIPS 203 ByteDecode_12 modulus";
+                            if (res.ecdh_attempted) res.detail += " + ECDH curve";
+                            res.detail += " validated (" + res.kem_alg + ")";
+                        }
                     }
+                }
+            }
+        } else if (ecdh_spec.has_value()) {
+            const KeyShareEntry* ch_share = find_pqc_client_share(artifact.client_hello, *group_opt);
+            if (ch_share && !ch_share->key_exchange_b64.empty()) {
+                auto raw_opt = base64_decode(ch_share->key_exchange_b64);
+                res.attempted = true;
+                res.ecdh_attempted = true;
+                if (!raw_opt.has_value() ||
+                    ecdh_spec->client_offset + ecdh_spec->key_len > raw_opt->size()) {
+                    res.ecdh_key_ok = false;
+                    res.detail = "Classical/draft ECDH key_share byte length mismatch";
+                } else {
+                    auto ch_ecdh = std::span<const uint8_t>(*raw_opt).subspan(
+                        ecdh_spec->client_offset, ecdh_spec->key_len);
+                    res.ecdh_key_ok =
+                        validate_ecdh_public_key(ecdh_spec->ecdh_group, ch_ecdh) &&
+                        validate_server_ecdh(*ecdh_spec);
+                    res.detail = res.ecdh_key_ok
+                                     ? "ECDH public key curve check passed"
+                                     : "ECDH public key failed curve/small-order validation";
                 }
             }
         }
@@ -266,6 +467,11 @@ OqsValidationResult OqsVerifier::verify_artifact(const HandshakeArtifact& artifa
                 std::string sig_msg;
                 res.sig_verify_ok = verify_mldsa_signature(
                     res.sig_alg, *tbs, *sig_bytes, *pub, sig_msg);
+                if (!artifact.certificate.leaf_spki_oid.empty() &&
+                    artifact.certificate.leaf_spki_oid != sig_spec->oid) {
+                    sig_msg += " (note: leaf SPKI OID " + artifact.certificate.leaf_spki_oid +
+                               " differs from " + std::string(sig_spec->oid) + ")";
+                }
                 if (!res.detail.empty()) res.detail += "; ";
                 res.detail += sig_msg;
             }

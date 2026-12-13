@@ -1,0 +1,1 @@
+{"sensor_id": "s1", "batch_id": "b1", "artifacts": [{"flow_id": "f1", "client_hello": {"sni": "a.b", "supported_groups": [4588]}}]}

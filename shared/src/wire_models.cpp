@@ -119,6 +119,7 @@ void to_json(nlohmann::json& j, const HandshakeArtifact& v) {
         {"certificate", v.certificate},
         {"had_hello_retry_request", v.had_hello_retry_request},
         {"hrr_dropped_pqc", v.hrr_dropped_pqc},
+        {"pqc_retry_fallback", v.pqc_retry_fallback},
     };
 }
 
@@ -136,6 +137,7 @@ void from_json(const nlohmann::json& j, HandshakeArtifact& v) {
     }
     v.had_hello_retry_request = j.value("had_hello_retry_request", false);
     v.hrr_dropped_pqc = j.value("hrr_dropped_pqc", false);
+    v.pqc_retry_fallback = j.value("pqc_retry_fallback", false);
 }
 
 void to_json(nlohmann::json& j, const BatchRequest& v) {
@@ -159,6 +161,8 @@ void to_json(nlohmann::json& j, const OqsValidationResult& v) {
         {"kem_length_ok", v.kem_length_ok},
         {"kem_modulus_ok", v.kem_modulus_ok},
         {"kem_encaps_ok", v.kem_encaps_ok},
+        {"ecdh_attempted", v.ecdh_attempted},
+        {"ecdh_key_ok", v.ecdh_key_ok},
         {"sig_alg", v.sig_alg},
         {"sig_length_ok", v.sig_length_ok},
         {"sig_verify_ok", v.sig_verify_ok},
@@ -172,6 +176,8 @@ void from_json(const nlohmann::json& j, OqsValidationResult& v) {
     v.kem_length_ok = j.value("kem_length_ok", false);
     v.kem_modulus_ok = j.value("kem_modulus_ok", false);
     v.kem_encaps_ok = j.value("kem_encaps_ok", false);
+    v.ecdh_attempted = j.value("ecdh_attempted", false);
+    v.ecdh_key_ok = j.value("ecdh_key_ok", false);
     v.sig_alg = j.value("sig_alg", std::string{});
     v.sig_length_ok = j.value("sig_length_ok", false);
     v.sig_verify_ok = j.value("sig_verify_ok", false);
@@ -187,6 +193,7 @@ void to_json(nlohmann::json& j, const PostureVerdict& v) {
         {"posture_tier", v.posture_tier},
         {"quantum_status", v.quantum_status},
         {"harvest_now_decrypt_later", v.harvest_now_decrypt_later},
+        {"client_offered_pqc", v.client_offered_pqc},
         {"cnsa_2_0_compliant", v.cnsa_2_0_compliant},
         {"downgrade_detected", v.downgrade_detected},
         {"downgrade_reason", v.downgrade_reason},
@@ -207,6 +214,7 @@ void from_json(const nlohmann::json& j, PostureVerdict& v) {
     v.posture_tier = j.value("posture_tier", std::string{});
     v.quantum_status = j.value("quantum_status", std::string{});
     v.harvest_now_decrypt_later = j.value("harvest_now_decrypt_later", std::string{});
+    v.client_offered_pqc = j.value("client_offered_pqc", false);
     v.cnsa_2_0_compliant = j.value("cnsa_2_0_compliant", false);
     v.downgrade_detected = j.value("downgrade_detected", false);
     v.downgrade_reason = j.value("downgrade_reason", std::string{});
@@ -239,6 +247,14 @@ void from_json(const nlohmann::json& j, BatchResponse& v) {
     v.verdicts = j.value("verdicts", std::vector<PostureVerdict>{});
     if (const auto it = j.find("cyclonedx_cbom"); it != j.end()) {
         v.cyclonedx_cbom = *it;
+    }
+}
+
+std::string safe_json_dump(const nlohmann::json& j) {
+    try {
+        return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    } catch (const std::exception&) {
+        return "{}";
     }
 }
 

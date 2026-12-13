@@ -9,6 +9,7 @@
 #include <ctime>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 namespace pqc::edge {
 namespace {
@@ -66,19 +67,33 @@ void release_flow_buffers(FlowContext& flow) {
     flow.certificate.reset();
 }
 
-bool src_is_tls_initiator(uint16_t src_port, uint16_t dst_port,
-                          uint8_t tcp_flags, std::span<const uint8_t> payload) {
+bool detect_tls_initiator(uint16_t src_port, uint16_t dst_port,
+                          uint8_t tcp_flags, std::span<const uint8_t> payload,
+                          bool& direction_confirmed_out) {
     const bool syn = (tcp_flags & 0x02u) != 0;
     const bool ack = (tcp_flags & 0x10u) != 0;
-    if (syn && !ack) return true;
-    if (syn && ack) return false;
+    if (syn && !ack) {
+        direction_confirmed_out = true;
+        return true;
+    }
+    if (syn && ack) {
+        direction_confirmed_out = true;
+        return false;
+    }
 
     if (payload.size() >= 6 && payload[0] == kTlsContentHandshake) {
         const uint8_t hs_type = payload[5];
-        if (hs_type == kTlsHandshakeClientHello) return true;
-        if (hs_type == kTlsHandshakeServerHello || hs_type == kTlsHandshakeCertificate) return false;
+        if (hs_type == kTlsHandshakeClientHello) {
+            direction_confirmed_out = true;
+            return true;
+        }
+        if (hs_type == kTlsHandshakeServerHello || hs_type == kTlsHandshakeCertificate) {
+            direction_confirmed_out = true;
+            return false;
+        }
     }
 
+    direction_confirmed_out = false;
     if (dst_port == 443 && src_port != 443) return true;
     if (src_port == 443 && dst_port != 443) return false;
     return true;
@@ -130,6 +145,20 @@ size_t FlowTupleHash::operator()(const FlowTuple& k) const noexcept {
         std::memcpy(&a, k.ip_lo.data() + w * 8, 8);
         std::memcpy(&b, k.ip_hi.data() + w * 8, 8);
         h ^= splitmix64(a + 0x517cc1b727220a95ULL * (w + 1));
+        h = splitmix64(h ^ b);
+    }
+    return static_cast<size_t>(h);
+}
+
+size_t RetryEndpointKeyHash::operator()(const RetryEndpointKey& k) const noexcept {
+    uint64_t h = splitmix64(static_cast<uint64_t>(k.af) | (static_cast<uint64_t>(k.server_port) << 8));
+    const size_t words = (k.af == 6) ? 2u : 1u;
+    for (size_t w = 0; w < words; ++w) {
+        uint64_t a = 0;
+        uint64_t b = 0;
+        std::memcpy(&a, k.client_ip.data() + w * 8, 8);
+        std::memcpy(&b, k.server_ip.data() + w * 8, 8);
+        h ^= splitmix64(a + 0x9e3779b97f4a7c15ULL * (w + 1));
         h = splitmix64(h ^ b);
     }
     return static_cast<size_t>(h);
@@ -188,6 +217,8 @@ void TcpReassembler::ingest_packet(const PacketView& pkt) {
         const uint16_t total_len = static_cast<uint16_t>((uint16_t(ip_span[2]) << 8) | ip_span[3]);
         if (ihl < 20 || total_len < ihl || total_len > ip_span.size()) return;
         if (ip_span[9] != 6) return;
+        // Skip IPv4 fragments (MF flag 0x20 or 13-bit fragment offset != 0) rather than misparsing body as TCP.
+        if ((ip_span[6] & 0x3Fu) != 0 || ip_span[7] != 0) return;
 
         src.af = dst.af = 4;
         std::memcpy(src.ip.data(), ip_span.data() + 12, 4);
@@ -247,6 +278,18 @@ void TcpReassembler::reap_capacity(uint64_t now_us) {
             ++it;
         }
     }
+    while (flows_.size() >= max_flows_ && !flows_.empty()) {
+        auto oldest = flows_.begin();
+        for (auto it = flows_.begin(); it != flows_.end(); ++it) {
+            if (it->second.last_seen_us < oldest->second.last_seen_us) {
+                oldest = it;
+            }
+        }
+        if (!oldest->second.emitted) {
+            maybe_emit(oldest->second, true);
+        }
+        flows_.erase(oldest);
+    }
 }
 
 void TcpReassembler::process_tcp_segment(const ParsedEndpoint& src, const ParsedEndpoint& dst,
@@ -262,7 +305,8 @@ void TcpReassembler::process_tcp_segment(const ParsedEndpoint& src, const Parsed
             ++dropped_flows_;
             return;
         }
-        const bool src_client = src_is_tls_initiator(src.port, dst.port, tcp_flags, payload);
+        bool dir_confirmed = false;
+        const bool src_client = detect_tls_initiator(src.port, dst.port, tcp_flags, payload, dir_confirmed);
         const ParsedEndpoint& cli = src_client ? src : dst;
         const ParsedEndpoint& srv = src_client ? dst : src;
 
@@ -274,6 +318,7 @@ void TcpReassembler::process_tcp_segment(const ParsedEndpoint& src, const Parsed
         ctx.client_port = cli.port;
         ctx.server_ip = format_ip(srv.af, srv.ip);
         ctx.server_port = srv.port;
+        ctx.direction_confirmed = dir_confirmed;
         ctx.first_seen_us = ts_us;
         ctx.last_seen_us = ts_us;
         ctx.flow_id = format_ip(key.af, key.ip_lo) + ":" + std::to_string(key.port_lo) + "<->" +
@@ -299,11 +344,21 @@ void TcpReassembler::process_tcp_segment(const ParsedEndpoint& src, const Parsed
     if (!dir.initialized) {
         if (tcp_flags & 0x02u) {
             dir.next_seq = seq + 1u;
+            dir.initial_seq = dir.next_seq;
+            dir.saw_syn = true;
             dir.initialized = true;
         } else if (!payload.empty()) {
             dir.next_seq = seq;
+            dir.initial_seq = seq;
+            dir.saw_syn = false;
             dir.initialized = true;
         }
+    } else if ((tcp_flags & 0x02u) && !dir.saw_syn && !dir.saw_tls_alignment) {
+        dir.saw_syn = true;
+        dir.initial_seq = seq + 1u;
+        dir.next_seq = dir.initial_seq;
+        dir.stream_bytes.clear();
+        drain_ooo(dir);
     }
 
     if (!payload.empty() && !dir.closed_or_done) {
@@ -353,6 +408,27 @@ void TcpReassembler::append_tcp_bytes(TcpDirectionBuffer& dir, uint32_t seq,
         return;
     }
 
+    if (!dir.saw_syn && !dir.saw_tls_alignment && !payload.empty()) {
+        const int32_t pre_diff = static_cast<int32_t>(seq - dir.initial_seq);
+        if (pre_diff < 0) {
+            const uint32_t gap_before = static_cast<uint32_t>(-pre_diff);
+            if (gap_before <= kMaxTlsHandshakeBytes &&
+                dir.buffered_ooo_bytes + dir.stream_bytes.size() + payload.size() <= kMaxTlsHandshakeBytes) {
+                if (!dir.stream_bytes.empty() && dir.ooo_segments.size() < kMaxOooSegmentsPerDir) {
+                    dir.buffered_ooo_bytes += dir.stream_bytes.size();
+                    dir.ooo_segments.push_back(TcpSegmentSlot{dir.initial_seq, std::move(dir.stream_bytes)});
+                    dir.stream_bytes.clear();
+                }
+                const size_t copy_n = std::min(kMaxTlsHandshakeBytes, payload.size());
+                dir.stream_bytes.assign(payload.begin(), payload.begin() + static_cast<ptrdiff_t>(copy_n));
+                dir.initial_seq = seq;
+                dir.next_seq = seq + static_cast<uint32_t>(copy_n);
+                drain_ooo(dir);
+                return;
+            }
+        }
+    }
+
     const int32_t diff = static_cast<int32_t>(seq - dir.next_seq);
     if (diff <= 0) {
         const uint32_t overlap = static_cast<uint32_t>(-diff);
@@ -384,27 +460,58 @@ void TcpReassembler::parse_flow_tls(FlowContext& flow, bool from_client) {
             dir.stream_bytes.begin(),
             dir.stream_bytes.begin() + static_cast<ptrdiff_t>(parsed.bytes_consumed));
     }
-    if (parsed.saw_application_data || parsed.parse_error) {
+    if (parsed.saw_tls_record_header || parsed.bytes_consumed > 0 || !parsed.messages.empty()) {
+        dir.saw_tls_alignment = true;
+    }
+    const bool allow_midstream_wait =
+        (!dir.saw_syn && !dir.saw_tls_alignment && dir.stream_bytes.size() < kMaxTlsHandshakeBytes);
+    if (parsed.saw_application_data || (parsed.parse_error && !allow_midstream_wait)) {
         dir.closed_or_done = true;
     }
 
+    auto swap_flow_direction = [&]() {
+        std::swap(flow.client_ip_bytes, flow.server_ip_bytes);
+        std::swap(flow.client_ip, flow.server_ip);
+        std::swap(flow.client_port, flow.server_port);
+        std::swap(flow.c2s, flow.s2c);
+    };
+
     for (auto& msg : parsed.messages) {
         if (msg.client_hello.has_value()) {
+            if (!flow.direction_confirmed) {
+                if (!from_client) {
+                    swap_flow_direction();
+                    from_client = true;
+                }
+                flow.direction_confirmed = true;
+            }
             flow.client_hello = std::move(msg.client_hello);
         }
         if (msg.server_hello.has_value()) {
+            if (!flow.direction_confirmed) {
+                if (from_client) {
+                    swap_flow_direction();
+                    from_client = false;
+                }
+                flow.direction_confirmed = true;
+            }
             if (msg.server_hello->is_hello_retry_request) {
                 flow.had_hello_retry_request = true;
-                if (flow.client_hello.has_value() && client_offered_pqc(*flow.client_hello) &&
-                    msg.server_hello->selected_group.has_value() &&
-                    !group_is_pqc_or_hybrid(*msg.server_hello->selected_group)) {
-                    flow.hrr_dropped_pqc = true;
+                if (msg.server_hello->selected_group.has_value()) {
+                    flow.hrr_selected_groups.push_back(*msg.server_hello->selected_group);
                 }
             } else {
                 flow.server_hello = std::move(msg.server_hello);
             }
         }
         if (msg.certificate.has_value()) {
+            if (!flow.direction_confirmed) {
+                if (from_client) {
+                    swap_flow_direction();
+                    from_client = false;
+                }
+                flow.direction_confirmed = true;
+            }
             flow.certificate = std::move(msg.certificate);
         }
     }
@@ -424,6 +531,16 @@ void TcpReassembler::maybe_emit(FlowContext& flow, bool force) {
     }
     if (!ready) return;
 
+    const bool ch_pqc = client_offered_pqc(*flow.client_hello);
+    if (flow.had_hello_retry_request && ch_pqc) {
+        for (uint16_t hrr_g : flow.hrr_selected_groups) {
+            if (!group_is_pqc_or_hybrid(hrr_g)) {
+                flow.hrr_dropped_pqc = true;
+                break;
+            }
+        }
+    }
+
     HandshakeArtifact art;
     art.flow_id = flow.flow_id;
     art.timestamp_utc = format_utc_timestamp(flow.first_seen_us);
@@ -441,6 +558,33 @@ void TcpReassembler::maybe_emit(FlowContext& flow, bool force) {
     }
     art.had_hello_retry_request = flow.had_hello_retry_request;
     art.hrr_dropped_pqc = flow.hrr_dropped_pqc;
+
+    const RetryEndpointKey rkey{flow.af, flow.server_port, flow.client_ip_bytes, flow.server_ip_bytes};
+    constexpr uint64_t kRetryWindowUs = 5ULL * 1000ULL * 1000ULL;
+    if (!art.server_hello.has_value() && ch_pqc) {
+        if (recent_pqc_failures_.size() >= 4096u) {
+            for (auto it = recent_pqc_failures_.begin(); it != recent_pqc_failures_.end();) {
+                if (flow.last_seen_us >= it->second &&
+                    (flow.last_seen_us - it->second) > kRetryWindowUs) {
+                    it = recent_pqc_failures_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (recent_pqc_failures_.size() >= 4096u) {
+                recent_pqc_failures_.erase(recent_pqc_failures_.begin());
+            }
+        }
+        recent_pqc_failures_[rkey] = flow.last_seen_us;
+    } else if (!ch_pqc) {
+        if (auto rit = recent_pqc_failures_.find(rkey); rit != recent_pqc_failures_.end()) {
+            if (flow.first_seen_us >= rit->second &&
+                (flow.first_seen_us - rit->second) <= kRetryWindowUs) {
+                art.pqc_retry_fallback = true;
+            }
+            recent_pqc_failures_.erase(rit);
+        }
+    }
 
     flow.emitted = true;
     flow.c2s.closed_or_done = true;

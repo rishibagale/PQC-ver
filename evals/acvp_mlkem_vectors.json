@@ -1,0 +1,63 @@
+{
+  "standard": "NIST FIPS 203 Section 7.2 ByteDecode_12",
+  "q": 3329,
+  "cases": [
+    {
+      "name": "mlkem512_exact_max_3328_valid",
+      "group_id": 512,
+      "kem_alg": "ML-KEM-512",
+      "ek_len": 800,
+      "coeff_fill": 3328,
+      "corrupt_triplet_idx": -1,
+      "expected_valid": true
+    },
+    {
+      "name": "mlkem512_coeff_3329_boundary_reject",
+      "group_id": 512,
+      "kem_alg": "ML-KEM-512",
+      "ek_len": 800,
+      "coeff_fill": 3328,
+      "corrupt_triplet_idx": 0,
+      "corrupt_coeff": 3329,
+      "expected_valid": false
+    },
+    {
+      "name": "mlkem768_exact_max_3328_valid",
+      "group_id": 513,
+      "kem_alg": "ML-KEM-768",
+      "ek_len": 1184,
+      "coeff_fill": 3328,
+      "corrupt_triplet_idx": -1,
+      "expected_valid": true
+    },
+    {
+      "name": "mlkem768_coeff_3329_last_triplet_reject",
+      "group_id": 513,
+      "kem_alg": "ML-KEM-768",
+      "ek_len": 1184,
+      "coeff_fill": 100,
+      "corrupt_triplet_idx": 383,
+      "corrupt_coeff": 3329,
+      "expected_valid": false
+    },
+    {
+      "name": "mlkem1024_exact_max_3328_valid",
+      "group_id": 514,
+      "kem_alg": "ML-KEM-1024",
+      "ek_len": 1568,
+      "coeff_fill": 3328,
+      "corrupt_triplet_idx": -1,
+      "expected_valid": true
+    },
+    {
+      "name": "mlkem1024_coeff_4095_middle_reject",
+      "group_id": 514,
+      "kem_alg": "ML-KEM-1024",
+      "ek_len": 1568,
+      "coeff_fill": 500,
+      "corrupt_triplet_idx": 250,
+      "corrupt_coeff": 4095,
+      "expected_valid": false
+    }
+  ]
+}

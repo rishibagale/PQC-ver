@@ -25,13 +25,23 @@ def main() -> int:
         print("Error: google-genai is not installed. Run: pip install -U google-genai", file=sys.stderr)
         return 2
 
-    payload = Path(args.input).read_text(encoding="utf-8")
-    # Validate JSON/JSONL compactly
+    payload = Path(args.input).read_text(encoding="utf-8", errors="replace").strip()
+    # Parse either single JSON document or multi-line JSONL (verdicts.jsonl).
     try:
         parsed = json.loads(payload)
         compact = json.dumps(parsed, separators=(",", ":"))[:30000]
     except json.JSONDecodeError:
-        compact = payload[:30000]
+        records = []
+        for line in payload.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                records.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                records = []
+                break
+        compact = json.dumps(records, separators=(",", ":"))[:30000] if records else payload[:30000]
 
     client = genai.Client()
     prompt = (

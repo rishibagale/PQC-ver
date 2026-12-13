@@ -443,3 +443,118 @@ TEST(TlsParserTest, ExtractsDerSubjectCommonNameAndHighArc2Oids) {
     EXPECT_EQ(parsed->leaf_sig_oid, "2.16.840.1.101.3.4.3.19");
     EXPECT_EQ(parsed->leaf_spki_oid, "2.48.1");
 }
+
+TEST(TlsParserTest, SanitizesNonUtf8SniAndDecodesLegacyT61AndBmpStringCommonNames) {
+    // Non-UTF-8 SNI raw bytes must never throw nlohmann::json::type_error.316
+    auto ch = build_client_hello_record(std::string("\xFF\xFE\x80.bad.local", 13), 0x11EC, 1216);
+    auto stream_res = pqc::edge::parse_tls_stream(ch);
+    ASSERT_EQ(stream_res.messages.size(), 1u);
+    ASSERT_TRUE(stream_res.messages[0].client_hello.has_value());
+    const std::string ch_json = pqc::safe_json_dump(nlohmann::json(*stream_res.messages[0].client_hello));
+    EXPECT_FALSE(ch_json.empty());
+
+    const std::vector<uint8_t> mldsa87_oid{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13};
+    const std::vector<uint8_t> cn_oid{0x55, 0x04, 0x03};
+
+    // 1. T61String (0x14) with ISO-8859-1 byte 0xFC ('u' with umlaut)
+    {
+        auto cn_attr = der_tlv(0x30, concat_vecs({der_tlv(0x06, cn_oid), der_tlv(0x14, {'m', 0xFC, 'l', 'l'})}));
+        auto subject_seq = der_tlv(0x30, der_tlv(0x31, cn_attr));
+        auto spki = der_tlv(0x30, concat_vecs({der_tlv(0x30, der_tlv(0x06, mldsa87_oid)), der_tlv(0x03, {0x00, 0x01})}));
+        auto tbs = der_tlv(0x30, concat_vecs({der_tlv(0x02, {0x01}), der_tlv(0x30, der_tlv(0x06, mldsa87_oid)),
+                                              subject_seq, der_tlv(0x30, {}), subject_seq, spki}));
+        auto cert = der_tlv(0x30, concat_vecs({tbs, der_tlv(0x30, der_tlv(0x06, mldsa87_oid)), der_tlv(0x03, {0x00, 0x02})}));
+        auto parsed = pqc::edge::parse_der_certificate_chain({cert}, "TLS12_CLEARTEXT");
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->subject_cn, "m\xC3\xBCll");
+        EXPECT_NO_THROW((void)nlohmann::json(*parsed).dump());
+    }
+
+    // 2. BMPString (0x1E) UTF-16BE "PQ"
+    {
+        auto cn_attr = der_tlv(0x30, concat_vecs({der_tlv(0x06, cn_oid), der_tlv(0x1E, {0x00, 'P', 0x00, 'Q'})}));
+        auto subject_seq = der_tlv(0x30, der_tlv(0x31, cn_attr));
+        auto spki = der_tlv(0x30, concat_vecs({der_tlv(0x30, der_tlv(0x06, mldsa87_oid)), der_tlv(0x03, {0x00, 0x01})}));
+        auto tbs = der_tlv(0x30, concat_vecs({der_tlv(0x02, {0x01}), der_tlv(0x30, der_tlv(0x06, mldsa87_oid)),
+                                              subject_seq, der_tlv(0x30, {}), subject_seq, spki}));
+        auto cert = der_tlv(0x30, concat_vecs({tbs, der_tlv(0x30, der_tlv(0x06, mldsa87_oid)), der_tlv(0x03, {0x00, 0x02})}));
+        auto parsed = pqc::edge::parse_der_certificate_chain({cert}, "TLS12_CLEARTEXT");
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->subject_cn, "PQ");
+        EXPECT_NO_THROW((void)nlohmann::json(*parsed).dump());
+    }
+}
+
+TEST(TlsParserTest, HandlesMidstreamOooAckFirstLateHrrRetryAndIpv4Fragmentation) {
+    // 1. Mid-stream OOO ClientHello (seg 2 arrives before seg 1 without SYN) + Ack-first on port 8443
+    {
+        auto ch = build_client_hello_record("mid-ooo.example", 0x11EC, 1216);
+        auto sh = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes256GcmSha384, 0x11EC, 1120);
+        const size_t split = 40;
+        std::vector<uint8_t> ch1(ch.begin(), ch.begin() + static_cast<ptrdiff_t>(split));
+        std::vector<uint8_t> ch2(ch.begin() + static_cast<ptrdiff_t>(split), ch.end());
+
+        std::vector<pqc::HandshakeArtifact> out;
+        pqc::edge::TcpReassembler reasm([&](pqc::HandshakeArtifact&& a) { out.push_back(std::move(a)); });
+
+        const uint32_t cli_ip = 0x0A000001;
+        const uint32_t srv_ip = 0x0A000002;
+        // Server bare ACK first on non-443 port 8443
+        reasm.ingest_packet({1000, 1, make_eth_ipv4_tcp(srv_ip, 8443, cli_ip, 50100, 9000, 0x10, {})});
+        // Segment 2 of ClientHello arrives BEFORE Segment 1 (no SYN)
+        reasm.ingest_packet({2000, 1, make_eth_ipv4_tcp(cli_ip, 50100, srv_ip, 8443, 1000 + static_cast<uint32_t>(split), 0x18, ch2)});
+        reasm.ingest_packet({3000, 1, make_eth_ipv4_tcp(cli_ip, 50100, srv_ip, 8443, 1000, 0x18, ch1)});
+        // Fragmented IPv4 frame (MF=1) must be ignored rather than corrupting ServerHello stream
+        auto bad_frag = make_eth_ipv4_tcp(srv_ip, 8443, cli_ip, 50100, 9000, 0x18, std::vector<uint8_t>(20, 0x99));
+        bad_frag[20] = 0x20;
+        reasm.ingest_packet({3500, 1, bad_frag});
+        // Real ServerHello arrives
+        reasm.ingest_packet({4000, 1, make_eth_ipv4_tcp(srv_ip, 8443, cli_ip, 50100, 9000, 0x18, sh)});
+
+        ASSERT_EQ(out.size(), 1u);
+        EXPECT_EQ(out[0].src_port, 50100);
+        EXPECT_EQ(out[0].dst_port, 8443);
+        EXPECT_EQ(out[0].client_hello.sni, "mid-ooo.example");
+        ASSERT_TRUE(out[0].server_hello.has_value());
+        EXPECT_EQ(out[0].server_hello->selected_group, 0x11EC);
+    }
+
+    // 2. Late ClientHello arriving after HRR still detects hrr_dropped_pqc, and RST->classical retry sets pqc_retry_fallback
+    {
+        auto ch_pqc = build_client_hello_record("hrr-late.example", 0x11EC, 1216);
+        auto hrr = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes256GcmSha384, 0x001D, 0, true);
+        auto ch_cls = build_client_hello_record("retry.example", 0x001D, 32);
+        auto sh_cls = build_server_hello_record(pqc::kTlsVersion13, pqc::kCipherAes128GcmSha256, 0x001D, 32);
+
+        std::vector<pqc::HandshakeArtifact> out;
+        pqc::edge::TcpReassembler reasm([&](pqc::HandshakeArtifact&& a) { out.push_back(std::move(a)); }, 2, 15000000ULL);
+
+        const uint32_t cli = 0xC0A8010A;
+        const uint32_t srv = 0xC6336401;
+        // HRR delivered before ClientHello
+        reasm.ingest_packet({10000, 1, make_eth_ipv4_tcp(srv, 443, cli, 41000, 200, 0x18, hrr)});
+        reasm.ingest_packet({11000, 1, make_eth_ipv4_tcp(cli, 41000, srv, 443, 100, 0x18, ch_pqc)});
+        reasm.flush_all();
+        ASSERT_EQ(out.size(), 1u);
+        EXPECT_TRUE(out[0].had_hello_retry_request);
+        EXPECT_TRUE(out[0].hrr_dropped_pqc);
+        out.clear();
+
+        // Cross-flow: PQC attempt RST, followed 1s later by classical-only attempt to same server:443
+        reasm.ingest_packet({1000000ULL, 1, make_eth_ipv4_tcp(cli, 42000, srv, 443, 1, 0x18, ch_pqc)});
+        reasm.ingest_packet({1010000ULL, 1, make_eth_ipv4_tcp(srv, 443, cli, 42000, 1, 0x04, {})});
+        reasm.ingest_packet({2000000ULL, 1, make_eth_ipv4_tcp(cli, 42001, srv, 443, 1, 0x18, ch_cls)});
+        reasm.ingest_packet({2010000ULL, 1, make_eth_ipv4_tcp(srv, 443, cli, 42001, 1, 0x18, sh_cls)});
+        ASSERT_EQ(out.size(), 2u);
+        EXPECT_FALSE(out[0].pqc_retry_fallback);
+        EXPECT_TRUE(out[1].pqc_retry_fallback);
+        out.clear();
+
+        // Bounded LRU flow eviction (max_flows = 2): 3 concurrent un-emitted flows evict oldest instead of dropping newest
+        reasm.ingest_packet({3000000ULL, 1, make_eth_ipv4_tcp(cli, 50001, srv, 443, 1, 0x18, ch_pqc)});
+        reasm.ingest_packet({3001000ULL, 1, make_eth_ipv4_tcp(cli, 50002, srv, 443, 1, 0x18, ch_pqc)});
+        reasm.ingest_packet({3002000ULL, 1, make_eth_ipv4_tcp(cli, 50003, srv, 443, 1, 0x18, ch_pqc)});
+        reasm.flush_all();
+        EXPECT_EQ(out.size(), 3u);
+    }
+}

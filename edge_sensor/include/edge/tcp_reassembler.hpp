@@ -40,12 +40,28 @@ struct TcpSegmentSlot {
 
 struct TcpDirectionBuffer {
     bool initialized{false};
+    bool saw_syn{false};
+    bool saw_tls_alignment{false};
+    uint32_t initial_seq{};
     uint32_t next_seq{};
     std::vector<uint8_t> stream_bytes;
     // Small unsorted slot vector avoids per-segment RB-tree allocations and handles 32-bit seq wrap cleanly.
     std::vector<TcpSegmentSlot> ooo_segments;
     size_t buffered_ooo_bytes{};
     bool closed_or_done{false};
+};
+
+struct RetryEndpointKey {
+    uint8_t af{4};
+    uint16_t server_port{};
+    std::array<uint8_t, 16> client_ip{};
+    std::array<uint8_t, 16> server_ip{};
+
+    bool operator==(const RetryEndpointKey&) const noexcept = default;
+};
+
+struct RetryEndpointKeyHash {
+    size_t operator()(const RetryEndpointKey& key) const noexcept;
 };
 
 struct FlowContext {
@@ -66,6 +82,8 @@ struct FlowContext {
     std::optional<ClientHelloMeta> client_hello;
     std::optional<ServerHelloMeta> server_hello;
     std::optional<CertificateMeta> certificate;
+    std::vector<uint16_t> hrr_selected_groups;
+    bool direction_confirmed{false};
     bool had_hello_retry_request{false};
     bool hrr_dropped_pqc{false};
     bool emitted{false};
@@ -110,6 +128,7 @@ private:
     size_t max_flows_;
     uint64_t flow_ttl_us_;
     std::unordered_map<FlowTuple, FlowContext, FlowTupleHash> flows_;
+    std::unordered_map<RetryEndpointKey, uint64_t, RetryEndpointKeyHash> recent_pqc_failures_;
     uint64_t dropped_flows_{0};
 };
 

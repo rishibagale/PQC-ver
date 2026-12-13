@@ -103,4 +103,8 @@ std::string base64_encode(std::span<const uint8_t> data);
 std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded);
 std::string make_rfc4122_uuid_v4();
 
+[[nodiscard]] std::string sanitize_utf8(std::string_view raw);
+[[nodiscard]] std::string latin1_to_utf8(std::span<const uint8_t> raw);
+[[nodiscard]] std::string utf16be_to_utf8(std::span<const uint8_t> raw);
+
 }  // namespace pqc

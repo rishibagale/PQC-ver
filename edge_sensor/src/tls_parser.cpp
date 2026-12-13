@@ -30,7 +30,8 @@ void parse_sni_extension(std::span<const uint8_t> data, std::string& out_sni) {
         auto name_bytes = list_opt->take(*len);
         if (!name_bytes) return;
         if (*type == 0x00 && !name_bytes->empty() && name_bytes->size() <= 255) {
-            out_sni.assign(reinterpret_cast<const char*>(name_bytes->data()), name_bytes->size());
+            out_sni = sanitize_utf8(
+                std::string_view(reinterpret_cast<const char*>(name_bytes->data()), name_bytes->size()));
             return;
         }
     }
@@ -259,10 +260,17 @@ std::string extract_common_name(std::span<const uint8_t> subject_seq_val) {
             DerTlv oid_tlv, val_tlv;
             if (!read_der_tlv(atv_seq.value, item_off, oid_tlv) || oid_tlv.tag != 0x06) continue;
             if (!read_der_tlv(atv_seq.value, item_off, val_tlv)) continue;
-            if (decode_oid(oid_tlv.value) == "2.5.4.3" && !val_tlv.value.empty() &&
-                val_tlv.value.size() <= 255) {
-                return std::string(reinterpret_cast<const char*>(val_tlv.value.data()),
-                                   val_tlv.value.size());
+            if (decode_oid(oid_tlv.value) == "2.5.4.3" && !val_tlv.value.empty()) {
+                if (val_tlv.tag == 0x1Eu && val_tlv.value.size() <= 512) {
+                    return utf16be_to_utf8(val_tlv.value);
+                }
+                if (val_tlv.value.size() <= 255) {
+                    if (val_tlv.tag == 0x14u) {
+                        return latin1_to_utf8(val_tlv.value);
+                    }
+                    return sanitize_utf8(std::string_view(
+                        reinterpret_cast<const char*>(val_tlv.value.data()), val_tlv.value.size()));
+                }
             }
         }
     }
@@ -409,6 +417,9 @@ TlsStreamParseResult parse_tls_stream(std::span<const uint8_t> stream_bytes) {
         if (*rec_len > 18432u) {
             result.parse_error = true;
             break;
+        }
+        if (content_type >= 0x14u && content_type <= 0x17u && ((*legacy_ver >> 8) == 0x03u)) {
+            result.saw_tls_record_header = true;
         }
         auto payload = rec_cur.take(*rec_len);
         if (!payload) {

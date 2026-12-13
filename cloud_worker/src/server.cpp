@@ -114,6 +114,7 @@ struct WorkerServer::Impl {
     explicit Impl(int threads) : pool(static_cast<size_t>(std::max(2, threads))) {}
     httplib::Server svr;
     BatchThreadPool pool;
+    std::mutex log_mu;
     bool routes_configured{false};
 };
 
@@ -170,7 +171,7 @@ void WorkerServer::configure_routes() {
             {"enabled_kems", verifier_->enabled_kems()},
             {"enabled_sigs", verifier_->enabled_sigs()},
         };
-        res.set_content(j.dump(), "application/json");
+        res.set_content(pqc::safe_json_dump(j), "application/json");
     });
 
     svr.Post("/v1/verify-batch", [this](const httplib::Request& req, httplib::Response& res) {
@@ -211,7 +212,7 @@ void WorkerServer::configure_routes() {
         } catch (const std::exception& e) {
             res.status = 400;
             nlohmann::json err = {{"error", std::string("invalid JSON batch: ") + e.what()}};
-            res.set_content(err.dump(), "application/json");
+            res.set_content(pqc::safe_json_dump(err), "application/json");
             return;
         }
 
@@ -226,9 +227,12 @@ void WorkerServer::configure_routes() {
             {"processing_ms", resp.processing_ms},
             {"avx2", resp.avx2_accelerated},
         };
-        std::cout << log_line.dump() << "\n" << std::flush;
+        {
+            std::lock_guard<std::mutex> lk(impl_->log_mu);
+            std::cout << pqc::safe_json_dump(log_line) << "\n" << std::flush;
+        }
 
-        res.set_content(nlohmann::json(resp).dump(), "application/json");
+        res.set_content(pqc::safe_json_dump(nlohmann::json(resp)), "application/json");
     });
 }
 

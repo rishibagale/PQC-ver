@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -32,10 +33,14 @@ int main() {
     if (const char* tok = std::getenv("PQC_BEARER_TOKEN")) {
         cfg.bearer_token = tok;
     }
+    if (const char* encaps_env = std::getenv("PQC_ENABLE_KEM_ENCAPS")) {
+        const std::string_view val(encaps_env);
+        cfg.enable_kem_encaps = (val == "1" || val == "true" || val == "TRUE");
+    }
     const unsigned hc = std::thread::hardware_concurrency();
     cfg.threads = static_cast<int>(std::max(2u, hc));
 
-    auto verifier = std::make_shared<pqc::worker::OqsVerifier>();
+    auto verifier = std::make_shared<pqc::worker::OqsVerifier>(cfg.enable_kem_encaps);
     std::cerr << "pqc_worker starting on " << cfg.host << ":" << cfg.port
               << " liboqs=" << verifier->liboqs_version()
               << " avx2=" << (verifier->avx2_supported() ? "true" : "false")

@@ -9,6 +9,7 @@ option(PQC_BUILD_EDGE "Build C++20 passive edge sensor" ON)
 option(PQC_BUILD_WORKER "Build C++20 Cloud Run OQS verification worker" ON)
 option(PQC_ENABLE_LIBPCAP "Enable libpcap live NIC capture in edge sensor" OFF)
 option(PQC_BUILD_TESTS "Build GoogleTest suite" ON)
+option(PQC_BUILD_FUZZERS "Build libFuzzer harnesses (Clang only)" OFF)
 
 include(FetchContent)
 
@@ -45,4 +46,8 @@ endif()
 if(PQC_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(PQC_BUILD_FUZZERS AND PQC_BUILD_EDGE)
+    add_subdirectory(fuzz)
 endif()
