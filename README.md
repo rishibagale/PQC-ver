@@ -11,7 +11,7 @@
 ![liboqs](https://img.shields.io/badge/liboqs-0.16.0%20AVX2-10B981)
 ![Standards](https://img.shields.io/badge/NIST-FIPS%20203%20%7C%20204%20%7C%20RFC%2010024-6366F1)
 ![CBOM](https://img.shields.io/badge/CycloneDX-1.6%20CBOM-06B6D4)
-![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan%20%2B%20UBSan%20Passing-22C55E)
+![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan%20%2B%20UBSan%20%2B%20LSan-22C55E)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
 [Why PQC Scanner](#why-this-scanner-exists--real-world-utility) ·
@@ -29,12 +29,12 @@
 
 ## What Is This Project?
 
-**PQC Readiness Network Scanner** is a split-plane, production-grade **C++20** security telemetry system that passively inspects network **TLS 1.0–1.3** handshakes to evaluate **Post-Quantum Cryptography (PQC)** readiness across live interfaces or `.pcap` captures—without terminating TLS, decrypting traffic, installing server agents, or running lattice cryptography on resource-constrained edge hardware.
+**PQC Readiness Network Scanner** is a split-plane **C++20** security telemetry system that passively inspects network **TLS 1.0–1.3** handshakes to evaluate **Post-Quantum Cryptography (PQC)** readiness across live interfaces or `.pcap` captures—without terminating TLS, decrypting traffic, installing server agents, or running lattice cryptography on resource-constrained edge hardware.
 
 It splits inspection into two decoupled planes:
 
-1. **Edge Sensor (`edge_sensor` -> `pqc_edge`)**: A **zero-crypto** passive C++20 probe (`libpcap` live NIC capture or built-in offline `.pcap` parser). It performs bounded 4-tuple TCP stream reassembly for multi-packet `>1,400 B` hybrid PQC `ClientHello`s, extracts TLS extensions and X.509 DER metadata using bounds-checked `std::span` parsing, compresses batches with `gzip`, and ships them asynchronously with a bounded SQLite dead-letter spool. **`pqc_edge` links zero `liboqs` libraries** (enforced automatically in CI).
-2. **Cloud Verification Worker (`cloud_worker` -> `pqc_worker`)**: A multi-threaded C++20 microservice compiled against **Open Quantum Safe `liboqs 0.16.0`** (`OQS_DIST_BUILD=ON`, `OQS_USE_AVX2_INSTRUCTIONS=ON`). It performs FIPS 203 `ByteDecode_12` modulus verification (`coeff < 3329`), `OQS_KEM_encaps`, and `OQS_SIG_verify` for ML-DSA certificates, classifies every flow into 9 actionable posture tiers, and emits **CycloneDX 1.6 Cryptographic Bill of Materials (CBOM)** telemetry.
+1. **Edge Sensor (`edge_sensor` -> `pqc_edge`)**: A **zero-crypto** passive C++20 probe (`libpcap` live NIC capture or built-in offline `.pcap` parser). It performs bounded 4-tuple TCP stream reassembly for multi-packet `>1,400 B` hybrid PQC `ClientHello`s (including mid-stream out-of-order recovery and IPv4/IPv6 fragment filtering), extracts sanitized UTF-8 TLS extensions and X.509 DER metadata (`T61String`, `BMPString`, `UTF8String`), compresses batches with `gzip`, and ships them asynchronously with a bounded SQLite dead-letter spool (`400`/`415` poison-pill drop + `401` IAM token refresh + `5xx` spool replay). **`pqc_edge` links zero `liboqs` or OpenSSL libraries** (enforced automatically in CI).
+2. **Cloud Verification Worker (`cloud_worker` -> `pqc_worker`)**: A multi-threaded C++20 microservice compiled against **Open Quantum Safe `liboqs 0.16.0`** (`OQS_DIST_BUILD=ON`, `OQS_USE_AVX2_INSTRUCTIONS=ON`) and **OpenSSL `Crypto`**. It enforces FIPS 203 `ByteDecode_12` modulus verification (`coeff < 3329`), validates classical & hybrid ECDH public keys (`X25519`/`X448` RFC 7748 small-order rejection and `P-256`/`P-384`/`P-521` curve checks), verifies `ServerHello` key-share presence, runs optional `OQS_KEM_encaps` (`PQC_ENABLE_KEM_ENCAPS=1`) and `OQS_SIG_verify` for ML-DSA certificates, classifies every flow into 10 actionable posture tiers, and emits schema-validated **CycloneDX 1.6 Cryptographic Bill of Materials (CBOM)** telemetry.
 
 ---
 
@@ -80,15 +80,15 @@ flowchart LR
 
     BATCH -->|"POST /v1/verify-batch (Content-Encoding: gzip)"| HTTP
 
-    subgraph CLOUD["Cloud Plane (pqc_worker — liboqs 0.16.0 AVX2)"]
+    subgraph CLOUD["Cloud Plane (pqc_worker — liboqs 0.16.0 AVX2 + OpenSSL Crypto)"]
         direction TB
         HTTP["WorkerServer (cpp-httplib + zlib)"] --> POOL["Concurrent Batch Worker Pool"]
-        POOL --> OQS["OqsVerifier (ByteDecode_12 + OQS_KEM_encaps + OQS_SIG_verify)"]
-        OQS --> CLASS["Posture Classifier (9 Tiers + Downgrade Detection)"]
+        POOL --> OQS["OqsVerifier (ByteDecode_12 + OpenSSL ECDH + OQS_SIG_verify)"]
+        OQS --> CLASS["Posture Classifier (10 Tiers + Downgrade Detection)"]
         CLASS --> CBOM["CycloneDX 1.6 CBOM Builder"]
     end
 
-    CBOM -->|"BatchResponse JSON"| VERDICTS["verdicts.jsonl"]
+    CBOM -->|"BatchResponse JSON"| VERDICTS["verdicts.jsonl + cbom.json"]
     VERDICTS -->|"Optional Remediation Brief"| GEMINI["Gemini API Advisor (gemini-4-hydrogen)"]
 ```
 
@@ -109,7 +109,7 @@ sequenceDiagram
     Edge->>Worker: POST /v1/verify-batch (gzip JSON + optional Bearer/IAM token)
 
     alt Cloud Worker Reachable (HTTP 200)
-        Worker->>Worker: Validate FIPS 203 ByteDecode_12 (< 3329) & OQS_KEM_encaps
+        Worker->>Worker: Validate FIPS 203 ByteDecode_12 (< 3329) & OpenSSL ECDH curves
         Worker->>Worker: Classify posture + generate CycloneDX 1.6 CBOM
         Worker-->>Edge: BatchResponse (PostureVerdict list + CBOM)
         Edge->>Edge: Write verdicts.jsonl & drain any older spooled batches
@@ -126,50 +126,63 @@ sequenceDiagram
 
 ```text
 PQC_project/
-├── CMakeLists.txt                       # Root C++20 build (nlohmann_json 3.12.0, zlib, -Wall -Wextra -Wpedantic -Werror)
+├── CMakeLists.txt                       # Root C++20 build (nlohmann_json 3.12.0, zlib, strict -Werror)
 ├── cloudbuild.yaml                      # Remote Google Cloud Build -> Artifact Registry -> Cloud Run Gen2 deploy
-├── .github/workflows/ci.yml             # Automated CI: AVX2 build, ctest, ldd zero-crypto check, tshark, E2E, ASan+UBSan
+├── .github/workflows/ci.yml             # 3-job CI: Release + E2E/Eval, ASan+UBSan+LSan, Clang libFuzzer
 │
 ├── shared/                              # pqc_shared static library (protocol truth & wire schemas)
 │   ├── include/pqc/
-│   │   ├── constants.hpp                # Canonical TLS IDs, RFC 4122 UUIDv4 generator, Base64 helpers
+│   │   ├── constants.hpp                # Canonical TLS IDs, RFC 4122 UUIDv4, Base64, UTF-8 / ASN.1 decoders
 │   │   ├── gzip.hpp                     # Bounded zlib compress/decompress API (zip-bomb defense)
 │   │   ├── wire_cursor.hpp              # Zero-copy bounds-checked big-endian binary WireCursor
-│   │   └── wire_models.hpp              # ClientHelloMeta, ServerHelloMeta, CertificateMeta, HandshakeArtifact, PostureVerdict
+│   │   └── wire_models.hpp              # ClientHelloMeta, ServerHelloMeta, CertificateMeta, safe_json_dump
 │   └── src/
-│       ├── constants.cpp                # IANA NamedGroup table (RFC 10024, FIPS 203, draft 0x6399, classical) & FIPS 204 OIDs
+│       ├── constants.cpp                # IANA NamedGroup table, FIPS 204 OIDs, UTF-8 / Latin-1 / UTF-16BE helpers
 │       ├── gzip.cpp                     # zlib deflate/inflate implementation
 │       └── wire_models.cpp              # JSON serialization/deserialization contracts
 │
-├── edge_sensor/                         # pqc_edge executable & pqc_edge_lib static library (ZERO liboqs)
+├── edge_sensor/                         # pqc_edge executable & pqc_edge_lib static library (ZERO liboqs/OpenSSL)
 │   ├── include/edge/                    # config.hpp, pcap_reader.hpp, tcp_reassembler.hpp, tls_parser.hpp, async_batcher.hpp
 │   └── src/
-│       ├── main.cpp                     # CLI parser, SIGINT/SIGTERM handling, JSONL writer
-│       ├── pcap_reader.cpp              # Built-in offline .pcap/.pcapng-header check + conditional libpcap live capture
-│       ├── tcp_reassembler.cpp          # 4-tuple bidirectional TCP stream tracker & HRR PQC-drop detector
-│       ├── tls_parser.cpp               # WireCursor TLS 1.0-1.3 handshake + DER X.509 CN/OID metadata extractor
-│       └── async_batcher.cpp            # jthread batch queue, CurlTransportClient, WAL SQLite spooler
+│       ├── main.cpp                     # Strict from_chars CLI, SIGINT/SIGTERM handling, CBOM dedup writer
+│       ├── pcap_reader.cpp              # Built-in offline .pcap reader + periodic idle flush libpcap capture
+│       ├── tcp_reassembler.cpp          # Bounded LRU 4-tuple stream reassembly, fragment filter, retry tracker
+│       ├── tls_parser.cpp               # WireCursor TLS 1.0-1.3 handshake + T61/BMPString DER extractor
+│       └── async_batcher.cpp            # jthread batch queue, CurlTransportClient, poison-pill & token refresh WAL
 │
 ├── cloud_worker/                        # pqc_worker microservice & pqc_worker_lib (liboqs 0.16.0 AVX2)
 │   ├── Dockerfile                       # Multi-stage debian:bookworm-slim build & non-root UID 10001 runtime
 │   ├── CMakeLists.txt                   # Links liboqs, OpenSSL::Crypto, threads; enables CPPHTTPLIB_ZLIB_SUPPORT
 │   ├── include/worker/                  # oqs_verifier.hpp, classifier.hpp, server.hpp
 │   └── src/
-│       ├── main.cpp                     # Worker entrypoint (0.0.0.0:${PORT:-8080}, PQC_BEARER_TOKEN)
-│       ├── oqs_verifier.cpp             # Thread-local OQS_KEM/OQS_SIG cache, OQS_thread_stop(), FIPS 203 & ML-DSA verify
-│       ├── classifier.cpp               # 9-tier posture engine + CycloneDX 1.6 CBOM builder
+│       ├── main.cpp                     # Worker entrypoint (0.0.0.0:${PORT:-8080}, PQC_ENABLE_KEM_ENCAPS)
+│       ├── oqs_verifier.cpp             # Thread-local OQS cache, FIPS 203 modulus, OpenSSL ECDH curve & ML-DSA verify
+│       ├── classifier.cpp               # 10-tier posture engine + CycloneDX 1.6 CBOM builder
 │       └── server.cpp                   # Persistent BatchThreadPool + cpp-httplib /healthz & /v1/verify-batch
 │
+├── fuzz/                                # Clang LibFuzzer + ASan + UBSan harnesses (-DPQC_BUILD_FUZZERS=ON)
+│   ├── CMakeLists.txt
+│   ├── fuzz_tls_parser.cpp              # Fuzzes parse_tls_stream, TcpReassembler & UTF-8 JSON serialization
+│   ├── fuzz_der_cert.cpp                # Fuzzes DER X.509 certificate chains & T61/BMPString CN decoding
+│   └── fuzz_gzip_json.cpp               # Fuzzes bounded gzip inflation & BatchRequest JSON parsing
+│
+├── evals/                               # Immutable differential, schema, and NIST ACVP evaluation gate
+│   ├── run_evals.py                     # pqc_edge vs tshark -T json parity, OpenSSL live TLS, CLI failure modes
+│   ├── acvp_mlkem_vectors.json          # FIPS 203 ByteDecode_12 boundary (< 3329 vs >= 3329) vectors
+│   ├── bom-1.6.schema.json              # Vendored official OWASP CycloneDX 1.6 JSON Schema validator
+│   └── corpus/                          # Checked-in binary seeds for all 3 libFuzzer targets
+│
 ├── tests/                               # GoogleTest v1.15.2 test suite (ctest)
-│   ├── test_tls_parser.cpp              # Wraparound OOO reassembly, DLT_LINUX_SLL2, HRR/downgrade, DER CN/OID
-│   ├── test_oqs_verifier.cpp            # Real liboqs ML-KEM-768 & ML-DSA-87 vectors, modulus rejection, 16-thread stress
-│   ├── test_classifier.cpp              # CNSA 2.0, hybrid, draft, downgrade, and CycloneDX CBOM checks
-│   ├── test_batcher.cpp                 # Gzip round-trip, outage SQLite spooling, and FIFO replay verification
+│   ├── test_tls_parser.cpp              # Midstream OOO, wraparound, SLL2, T61/BMPString, IPv4 frag, LRU eviction
+│   ├── test_oqs_verifier.cpp            # Real liboqs ML-KEM-768/ML-DSA-87, ECDH curve/small-order, missing SH share
+│   ├── test_classifier.cpp              # CNSA 2.0 SPKI check, PQC_KEM_READY, downgrade precision, CycloneDX 1.6
+│   ├── test_batcher.cpp                 # --batch-size 0 guard, gzip spool replay, 400 drop vs 401 token refresh
 │   └── test_e2e_loopback.cpp            # Live CurlTransportClient <-> WorkerServer gzip & Bearer 401 integration test
 │
 ├── tools/
 │   ├── pcap_gen.py                      # Deterministic synthetic multi-flow PCAP generator for CI & Wireshark checks
-│   └── gemini_advisor.py                # Optional Google GenAI (gemini-4-hydrogen) remediation report CLI
+│   ├── gemini_advisor.py                # Optional Google GenAI (gemini-4-hydrogen) JSON/JSONL remediation CLI
+│   └── local_ci.ps1                     # Docker-based local CI runner (test, ASan/LSan, fuzzing)
 │
 └── infra/
     └── deploy_cloud_run.ps1             # PowerShell helper for Artifact Registry + Cloud Build + Cloud Run deployment
@@ -350,35 +363,36 @@ python3 tools/gemini_advisor.py --input verdicts.jsonl --model gemini-4-hydrogen
 flowchart TD
     START["HandshakeArtifact + OqsValidationResult"] --> SH{"ServerHello Observed?"}
     SH -- No --> C_ONLY["CLIENT_OFFER_PQC_NO_SERVERHELLO / CLIENT_OFFER_CLASSICAL_ONLY"]
-    SH -- Yes --> DG{"Downgrade Sentinel, HRR PQC Drop, or Classical Fallback after PQC Offer?"}
+    SH -- Yes --> DG{"DOWNGRD Sentinel, HRR PQC Drop, or Cross-Flow Retry Fallback?"}
     DG -- Yes --> DOWN["DOWNGRADE_DETECTED (HNDL: yes, Status: vulnerable)"]
-    DG -- No --> MATH{"liboqs KEM Modulus/Encaps or ML-DSA Sig Failed?"}
+    DG -- No --> MATH{"FIPS 203 Modulus, ECDH Curve, or ML-DSA Failed?"}
     MATH -- Yes --> BAD["CRYPTO_VALIDATION_FAILED (HNDL: yes, Status: unknown)"]
     MATH -- No --> GRP{"Selected Key Exchange Category"}
 
     GRP -- "PostQuantum (0x0200..0x0202)" --> CNSA{"MLKEM1024 + TLS 1.3 + AES-256-GCM-SHA384?"}
-    CNSA -- Yes --> CERT{"ML-DSA-87 Cert Verified?"}
+    CNSA -- Yes --> CERT{"ML-DSA-87 Sig & SPKI Verified?"}
     CERT -- "Yes" --> C20["CNSA_2_0_COMPLIANT (cnsa_2_0_compliant: true)"]
     CERT -- "Encrypted / Unobserved" --> KEM["CNSA_2_0_KEM_ONLY"]
-    CERT -- "Classical Cert" --> HYB1["HYBRID_PQC_READY"]
-    CNSA -- "No" --> HYB2["HYBRID_PQC_READY (Upgrade hints)"]
+    CERT -- "Classical Cert / SPKI" --> PQC1["PQC_KEM_READY"]
+    CNSA -- "No" --> PQC2["PQC_KEM_READY (Upgrade hints)"]
 
     GRP -- "Hybrid (0x11EC / 0x11EB / 0x11ED)" --> HYB["HYBRID_PQC_READY (HNDL: no, Status: hybrid)"]
     GRP -- "DraftDeprecated (0x6399)" --> DRFT["DRAFT_PQC_DEPRECATED (HNDL: unknown)"]
-    GRP -- "Classical / Unknown" --> CLAS["CLASSICAL_ONLY (HNDL: yes, Status: vulnerable)"]
+    GRP -- "Classical / Unknown" --> CLAS["CLASSICAL_ONLY (tracks client_offered_pqc)"]
 ```
 
-### Complete 9-Tier Verdict Matrix
+### Complete 10-Tier Verdict Matrix
 
 | `posture_tier` | `quantum_status` | `harvest_now_decrypt_later` | Meaning & Criteria |
 | :--- | :--- | :--- | :--- |
-| **`CNSA_2_0_COMPLIANT`** | `post_quantum` | `no` | `MLKEM1024` (`0x0202`) + TLS 1.3 + `TLS_AES_256_GCM_SHA384` (`0x1302`) + verified `ML-DSA-87` (`2.16.840.1.101.3.4.3.19`) certificate signature. |
+| **`CNSA_2_0_COMPLIANT`** | `post_quantum` | `no` | `MLKEM1024` (`0x0202`) + TLS 1.3 + `TLS_AES_256_GCM_SHA384` (`0x1302`) + verified `ML-DSA-87` (`2.16.840.1.101.3.4.3.19`) on **both** `leaf_sig_oid` and `leaf_spki_oid`. |
 | **`CNSA_2_0_KEM_ONLY`** | `post_quantum` | `no` | `MLKEM1024` + TLS 1.3 + `AES-256-GCM-SHA384` satisfied; Certificate encrypted under TLS 1.3 or unobserved cleanly. |
-| **`HYBRID_PQC_READY`** | `hybrid` / `post_quantum` | `no` | RFC 10024 hybrid (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) or pure FIPS 203 ML-KEM verified by `ByteDecode_12` + `OQS_KEM_encaps`. |
+| **`PQC_KEM_READY`** | `post_quantum` | `no` | Pure FIPS 203 `MLKEM512`/`768`/`1024` verified, without full CNSA 2.0 `ML-DSA-87` + `AES-256-GCM-SHA384` compliance. |
+| **`HYBRID_PQC_READY`** | `hybrid` | `no` | RFC 10024 hybrid (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) verified by `ByteDecode_12` + OpenSSL curve check. |
 | **`DRAFT_PQC_DEPRECATED`** | `hybrid` | `unknown` | Obsolete `X25519Kyber768Draft00` (`0x6399`) negotiated; scheduled for upgrade to `0x11EC`. |
-| **`CLASSICAL_ONLY`** | `vulnerable` | `yes` | Classical ECDHE/X25519/FFDHE or TLS <= 1.2 session where client did not offer PQC. |
-| **`DOWNGRADE_DETECTED`** | `vulnerable` | `yes` | RFC 8446 `DOWNGRD\x01`/`\x00` sentinel, `HelloRetryRequest` dropping PQC for classical, or classical fallback when client offered PQC. |
-| **`CRYPTO_VALIDATION_FAILED`** | `unknown` | `yes` | Wire key-share byte length violated RFC 10024, polynomial coefficient >= `3329`, `OQS_KEM_encaps` failed, or `OQS_SIG_verify` failed. |
+| **`CLASSICAL_ONLY`** | `vulnerable` | `yes` | Classical ECDHE/X25519/FFDHE or TLS `<= 1.2` negotiated cleanly (tags `client_offered_pqc: true` if client offered PQC, preventing false MitM alerts). |
+| **`DOWNGRADE_DETECTED`** | `vulnerable` | `yes` | Explicit downgrade signal: RFC 8446 `DOWNGRD\x01`/`\x00` sentinel, `HelloRetryRequest` stripping PQC for classical, or cross-flow PQC failure -> classical retry within `5s`. |
+| **`CRYPTO_VALIDATION_FAILED`** | `unknown` | `yes` | Wire key-share length/missing share error, FIPS 203 coeff `>= 3329`, invalid/small-order ECDH curve key, or `OQS_SIG_verify` failure. |
 | **`CLIENT_OFFER_PQC_NO_SERVERHELLO`** | `unknown` | `unknown` | Client advertised PQC/hybrid groups or shares, but `ServerHello` was missing from capture. |
 | **`CLIENT_OFFER_CLASSICAL_ONLY`** | `vulnerable` | `unknown` | Client offered classical groups only and `ServerHello` was not captured. |
 
@@ -423,10 +437,12 @@ flowchart TD
 | `--bpf <filter>` | — | `tcp port 443` | libpcap BPF filter expression for live capture |
 | `--endpoint <url>` | `PQC_CLOUD_ENDPOINT` | `http://127.0.0.1:8080/v1/verify-batch` | Worker `/v1/verify-batch` URL |
 | `--token <bearer>` | `PQC_BEARER_TOKEN` / `PQC_IAM_TOKEN` | `""` | Sent as `Authorization: Bearer <token>` |
-| `--batch-size <n>` | — | `32` | Max artifacts batched per HTTP request |
-| `--flush-ms <ms>` | — | `2000` | Max wait interval before partial batch flush |
+| `--iam-token-file <path>` | `PQC_IAM_TOKEN_FILE` | `""` | Refreshable Cloud Run IAM token file polled on HTTP `401`/`403` |
+| `--batch-size <n>` | — | `32` | Max artifacts batched per HTTP request (`>= 1`, validated via `from_chars`) |
+| `--flush-ms <ms>` | — | `2000` | Max wait interval before partial batch flush (`>= 20`) |
 | `--spool-db <path>` | — | `spool.db` | SQLite file for dead-letter batch persistence (`max_spool_batches = 1000`) |
 | `--output <path>` | — | `stdout` | Append JSONL `PostureVerdict` lines (or `HandshakeArtifact` in `--dry-run`) |
+| `--cbom-out <path>` | — | `""` | Write deduplicated CycloneDX 1.6 CBOM JSON document |
 | `--dry-run` | — | `false` | Parse and emit artifacts locally without HTTP POST |
 
 </details>
@@ -437,6 +453,7 @@ flowchart TD
 - **Environment Variables**:
   - `PORT` (default `8080`): HTTP listen port (`0.0.0.0`).
   - `PQC_BEARER_TOKEN` (optional): Enforces constant-time `Authorization: Bearer <token>` check on `POST /v1/verify-batch` (returns HTTP `401` on mismatch).
+  - `PQC_ENABLE_KEM_ENCAPS` (`1` / `true`, default off): Optionally runs `OQS_KEM_encaps` on top of FIPS 203 `ByteDecode_12` modulus + OpenSSL ECDH curve validation.
 - **Concurrency & Bounds**:
   - `CPPHTTPLIB_THREAD_POOL_COUNT=8`, `CPPHTTPLIB_ZLIB_SUPPORT` enabled (`cpp-httplib v0.70.0`).
   - Worker verification pool scales dynamically to `std::max(2u, hardware_concurrency)`.
@@ -461,6 +478,7 @@ flowchart TD
   "posture_tier": "HYBRID_PQC_READY",
   "quantum_status": "hybrid",
   "harvest_now_decrypt_later": "no",
+  "client_offered_pqc": true,
   "cnsa_2_0_compliant": false,
   "downgrade_detected": false,
   "downgrade_reason": "",
@@ -473,11 +491,13 @@ flowchart TD
     "kem_alg": "ML-KEM-768",
     "kem_length_ok": true,
     "kem_modulus_ok": true,
-    "kem_encaps_ok": true,
+    "kem_encaps_ok": false,
+    "ecdh_attempted": true,
+    "ecdh_key_ok": true,
     "sig_alg": "",
     "sig_length_ok": false,
     "sig_verify_ok": false,
-    "detail": "FIPS 203 modulus + liboqs encaps verified (ML-KEM-768)"
+    "detail": "FIPS 203 ByteDecode_12 modulus + ECDH curve validated (ML-KEM-768)"
   },
   "recommendations": [
     "Key exchange is quantum-resistant (NIST transition hybrid); plan ML-DSA certificate migration per NIST IR 8547."
@@ -485,14 +505,15 @@ flowchart TD
 }
 ```
 
-#### Example `cyclonedx_cbom` snippet inside `BatchResponse`
+#### Example `cyclonedx_cbom` snippet (`--cbom-out cbom.json`)
 
 ```json
 {
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:pqc-batch-edge-sensor-01-1",
+  "serialNumber": "urn:uuid:e4f0e8c0-2a1d-4d62-9f4e-8b3d1c9a2e10",
+  "version": 1,
   "components": [
     {
       "type": "cryptographic-asset",
@@ -502,7 +523,7 @@ flowchart TD
         "assetType": "algorithm",
         "algorithmProperties": {
           "primitive": "kem",
-          "algorithmFamily": "ML-KEM-768",
+          "parameterSetIdentifier": "ML-KEM-768",
           "nistQuantumSecurityLevel": 3
         },
         "oid": "2.16.840.1.101.3.4.4.2"
@@ -523,6 +544,7 @@ flowchart TD
 | `PQC_BUILD_WORKER` | `ON` | `ON` | Build `pqc_worker_lib` + `pqc_worker` (requires `liboqs`) |
 | `PQC_ENABLE_LIBPCAP` | `OFF` | `ON` | Enable live NIC capture (`pcap_open_live`); offline `.pcap` works either way |
 | `PQC_BUILD_TESTS` | `ON` | `ON` | Fetch/use GoogleTest `v1.15.2` and register `pqc_tests` in `ctest` |
+| `PQC_BUILD_FUZZERS` | `OFF` | `ON` | Build Clang libFuzzer targets (`fuzz_tls_parser`, `fuzz_der_cert`, `fuzz_gzip_json`) |
 
 Hardening limits enforced in source:
 - `kMaxKeyShareBytes = 8192`, `kMaxTlsHandshakeBytes = 65536`, `kMaxBatchDecompressedBytes = 16 MiB`.
@@ -537,15 +559,17 @@ Hardening limits enforced in source:
 
 ### GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))
 
-Every push to `main`, `sys/**`, `feat/**`, or `fix/**` (plus PRs to `main` and weekly Monday regression runs) executes two automated Ubuntu jobs with per-branch concurrency cancellation and zero local toolchain requirements:
+Every push to `main`, `sys/**`, `feat/**`, or `fix/**` (plus PRs to `main` and weekly Monday regression runs) executes three automated Ubuntu jobs (plus optional local Docker verification via [`tools/local_ci.ps1`](tools/local_ci.ps1)):
 
 1. **`Build, ctest (AVX2 liboqs) & E2E PCAP Smoke Test`**:
    - Builds & caches `liboqs 0.16.0` (`-DOQS_DIST_BUILD=ON -DOQS_USE_AVX2_INSTRUCTIONS=ON`).
    - Compiles all C++20 targets with strict warnings and runs `ctest`.
    - Enforces `ldd build/edge_sensor/pqc_edge` contains zero `liboqs` references.
-   - Generates `tests/fixtures/sample_pqc.pcap` via `tools/pcap_gen.py`, cross-checks via `capinfos` + `tshark`, starts `pqc_worker`, runs `pqc_edge` live over HTTP gzip, asserts `HYBRID_PQC_READY`, `DRAFT_PQC_DEPRECATED`, and `DOWNGRADE_DETECTED` verdicts, and uploads the `pqc-scanner-linux-x86_64` build artifact.
-2. **`ASan + UBSan Memory & UB Check`**:
-   - Compiles and executes the entire `ctest` suite under `-fsanitize=address,undefined -fno-omit-frame-pointer`.
+   - Generates `tests/fixtures/sample_pqc.pcap` via `tools/pcap_gen.py`, runs `pqc_edge` -> `pqc_worker` with `--cbom-out cbom.json`, and runs [`evals/run_evals.py`](evals/run_evals.py) (`tshark -r - -T json` differential parity, live OpenSSL TLS handshake capture, CycloneDX `bom-1.6.schema.json` validation, NIST ACVP ML-KEM modulus vectors, and CLI failure-mode checks).
+2. **`ASan + UBSan + LSan Memory, Leak & UB Check`**:
+   - Compiles and executes both `ctest` and [`evals/run_evals.py`](evals/run_evals.py) under `-fsanitize=address,undefined` with `ASAN_OPTIONS=detect_leaks=1`.
+3. **`Clang libFuzzer Corpus & Exploration Gate`**:
+   - Builds `fuzz_tls_parser`, `fuzz_der_cert`, and `fuzz_gzip_json` under `clang++ -fsanitize=fuzzer,address,undefined` and runs seeded exploration against [`evals/corpus/`](evals/corpus/).
 
 ### GoogleTest Suite (`tests/`)
 
