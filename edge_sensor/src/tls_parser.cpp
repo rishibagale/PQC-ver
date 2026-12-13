@@ -414,13 +414,15 @@ TlsStreamParseResult parse_tls_stream(std::span<const uint8_t> stream_bytes) {
         const auto rec_len = rec_cur.be16();
         if (!ct || !legacy_ver || !rec_len) break;
         const uint8_t content_type = *ct;
-        if (*rec_len > 18432u) {
+        const bool valid_tls_hdr =
+            (content_type >= 0x14u && content_type <= 0x17u) &&
+            ((*legacy_ver >> 8) == 0x03u) &&
+            (*rec_len <= 18432u);
+        if (!valid_tls_hdr) {
             result.parse_error = true;
             break;
         }
-        if (content_type >= 0x14u && content_type <= 0x17u && ((*legacy_ver >> 8) == 0x03u)) {
-            result.saw_tls_record_header = true;
-        }
+        result.saw_tls_record_header = true;
         auto payload = rec_cur.take(*rec_len);
         if (!payload) {
             // Rewind 5-byte record header so caller retains the partial record for future TCP segments.

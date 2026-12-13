@@ -41,7 +41,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     uint32_t seq_s = 5000u;
     for (size_t seg = 0; seg < 6 && offset + 4 < size; ++seg) {
         const uint8_t ctrl = data[offset++];
-        const size_t chunk_len = std::min<size_t>(size - offset, static_cast<size_t>(data[offset++]) + 1u);
+        const size_t len_hint = static_cast<size_t>(data[offset++]) + 1u;
+        const size_t chunk_len = std::min<size_t>(size - offset, len_hint);
         const bool from_client = (ctrl & 0x01u) == 0;
         const uint8_t tcp_flags = (ctrl & 0x02u) ? 0x02u : ((ctrl & 0x04u) ? 0x01u : 0x18u);
 
