@@ -341,22 +341,63 @@ def _run_differential_and_e2e_evals(edge_bin: Path, worker_bin: Path, schema_pat
 
     tshark_bin = shutil.which("tshark")
     if tshark_bin:
-        with eval_pcap.open("rb") as pf:
-            ts_proc = subprocess.run(
-                [tshark_bin, "-r", "-", "-T", "json", "-Y", "tls.handshake.type == 1 || tls.handshake.type == 2"],
-                stdin=pf,
-                capture_output=True,
-                check=True,
-            )
+        ts_proc = subprocess.run(
+            [
+                tshark_bin,
+                "-r", "-",
+                "-T", "json",
+                "-Y", "tls.handshake.type == 1 || tls.handshake.type == 2",
+                "-e", "tls.handshake.type",
+                "-e", "tls.handshake.extensions_server_name",
+                "-e", "tls.handshake.extensions_supported_group",
+                "-e", "tls.handshake.extensions_key_share_group",
+                "-e", "tls.handshake.ciphersuite",
+            ],
+            input=eval_pcap.read_bytes(),
+            capture_output=True,
+            check=True,
+        )
         tshark_pkts = json.loads(ts_proc.stdout.decode("utf-8", errors="replace"))
         tshark_snis: set[str] = set()
+        tshark_groups: set[int] = set()
+        tshark_key_shares: set[int] = set()
+        tshark_ciphers: set[int] = set()
         for pkt in tshark_pkts:
             vals: list[str] = []
             _walk_tshark_values(pkt, "tls.handshake.extensions_server_name", vals)
             tshark_snis.update(vals)
+            for key, target in (
+                ("tls.handshake.extensions_supported_group", tshark_groups),
+                ("tls.handshake.extensions_key_share_group", tshark_key_shares),
+                ("tls.handshake.ciphersuite", tshark_ciphers),
+            ):
+                nums: list[str] = []
+                _walk_tshark_values(pkt, key, nums)
+                for n in nums:
+                    try:
+                        target.add(int(n, 0))
+                    except ValueError:
+                        pass
+
+        edge_groups = {
+            g for a in edge_arts for g in a["client_hello"].get("supported_groups", [])
+        }
+        edge_selected = {
+            a["server_hello"]["selected_group"]
+            for a in edge_arts
+            if a.get("server_hello") and a["server_hello"].get("selected_group") is not None
+        }
+        edge_ciphers = {
+            a["server_hello"]["cipher_suite"]
+            for a in edge_arts
+            if a.get("server_hello")
+        }
         for ascii_sni in ("hybrid.eval.example", "classical-server.eval", "downgrade.eval"):
             assert ascii_sni in tshark_snis, f"tshark missing {ascii_sni}: {tshark_snis}"
             assert ascii_sni in edge_snis, f"pqc_edge missing {ascii_sni}: {edge_snis}"
+        assert 0x11EC in tshark_groups and 0x11EC in edge_groups
+        assert 0x11EC in tshark_key_shares and 0x11EC in edge_selected
+        assert 0x1302 in tshark_ciphers and 0x1302 in edge_ciphers
         if live_frames:
             assert "live-openssl.eval" in tshark_snis and "live-openssl.eval" in edge_snis
 
@@ -464,7 +505,8 @@ def _run_differential_and_e2e_evals(edge_bin: Path, worker_bin: Path, schema_pat
         assert len(lines) >= 6
     finally:
         worker_proc.terminate()
-        worker_proc.wait(timeout=5)
+        worker_rc = worker_proc.wait(timeout=10)
+        assert worker_rc == 0, f"pqc_worker exited non-zero on shutdown (possible leak): rc={worker_rc}"
 
 
 def main() -> int:
