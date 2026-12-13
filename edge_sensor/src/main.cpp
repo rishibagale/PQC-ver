@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace {
 
@@ -123,6 +124,8 @@ int main(int argc, char** argv) {
         out_file.open(cfg.output_jsonl_path, std::ios::app);
     }
     nlohmann::json merged_cbom;
+    std::unordered_set<std::string> seen_comp_refs;
+    std::unordered_set<std::string> seen_dep_refs;
 
     auto transport = std::make_shared<pqc::edge::CurlTransportClient>(cfg);
     pqc::edge::AsyncBatcher batcher(
@@ -144,20 +147,26 @@ int main(int argc, char** argv) {
                 !resp.cyclonedx_cbom.empty()) {
                 if (merged_cbom.is_null()) {
                     merged_cbom = resp.cyclonedx_cbom;
-                } else {
-                    auto merge_arr = [&](const char* key) {
-                        if (resp.cyclonedx_cbom.contains(key) && resp.cyclonedx_cbom[key].is_array()) {
-                            if (!merged_cbom.contains(key) || !merged_cbom[key].is_array()) {
-                                merged_cbom[key] = nlohmann::json::array();
-                            }
-                            for (const auto& item : resp.cyclonedx_cbom[key]) {
-                                merged_cbom[key].push_back(item);
-                            }
-                        }
-                    };
-                    merge_arr("components");
-                    merge_arr("dependencies");
+                    merged_cbom["components"] = nlohmann::json::array();
+                    merged_cbom["dependencies"] = nlohmann::json::array();
                 }
+                auto merge_unique = [&](const char* key, const char* ref_field,
+                                        std::unordered_set<std::string>& seen) {
+                    if (!resp.cyclonedx_cbom.contains(key) || !resp.cyclonedx_cbom[key].is_array()) {
+                        return;
+                    }
+                    if (!merged_cbom.contains(key) || !merged_cbom[key].is_array()) {
+                        merged_cbom[key] = nlohmann::json::array();
+                    }
+                    for (const auto& item : resp.cyclonedx_cbom[key]) {
+                        const std::string ref = item.is_object() ? item.value(ref_field, std::string{}) : std::string{};
+                        if (ref.empty() || seen.insert(ref).second) {
+                            merged_cbom[key].push_back(item);
+                        }
+                    }
+                };
+                merge_unique("components", "bom-ref", seen_comp_refs);
+                merge_unique("dependencies", "ref", seen_dep_refs);
             }
         });
     batcher.start();

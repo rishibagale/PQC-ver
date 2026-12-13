@@ -137,8 +137,9 @@ TEST(ClassifierTest, ClassifiesCnsa20AndHybridAndDraftAndDowngrade) {
                 EXPECT_EQ(alg_props.at("nistQuantumSecurityLevel"), 3);
                 EXPECT_FALSE(alg_props.contains("algorithmFamily"));
             }
-            if (comp.at("bom-ref") == "tls-flow-0") {
+            if (comp.at("bom-ref").get<std::string>().rfind("tls-flow-", 0) == 0) {
                 found_proto = true;
+                EXPECT_EQ(comp.at("bom-ref"), "tls-flow-f5");
                 const auto& cs = comp.at("cryptoProperties")
                                      .at("protocolProperties")
                                      .at("cipherSuites")

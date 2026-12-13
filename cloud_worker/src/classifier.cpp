@@ -199,6 +199,7 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
     nlohmann::json components = nlohmann::json::array();
     nlohmann::json deps = nlohmann::json::array();
     std::unordered_set<std::string> seen_alg_refs;
+    std::unordered_set<std::string> seen_flow_refs;
 
     auto ensure_algo = [&](const std::string& ref, const std::string& name,
                            const std::string& primitive, const std::string& param_set,
@@ -226,7 +227,18 @@ nlohmann::json build_cyclonedx_cbom(const std::string& batch_id,
 
     for (size_t i = 0; i < verdicts.size(); ++i) {
         const auto& v = verdicts[i];
-        const std::string proto_ref = "tls-flow-" + std::to_string(i);
+        std::string proto_ref = "tls-flow-";
+        if (!v.flow_id.empty()) {
+            proto_ref += v.flow_id;
+        } else if (!batch_id.empty()) {
+            proto_ref += batch_id + "-" + std::to_string(i);
+        } else {
+            proto_ref += std::to_string(i);
+        }
+        if (!seen_flow_refs.insert(proto_ref).second) {
+            proto_ref += "-" + std::to_string(i);
+            seen_flow_refs.insert(proto_ref);
+        }
         std::vector<std::string> flow_deps;
 
         if (v.selected_group_id.has_value()) {

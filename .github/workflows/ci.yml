@@ -193,9 +193,18 @@ jobs:
           kill "$WORKER_PID" || true
           wait "$WORKER_PID" 2>/dev/null || true
 
-          python3 evals/run_evals.py \
+          if ! python3 evals/run_evals.py \
             --edge-bin ./build/edge_sensor/pqc_edge \
-            --worker-bin ./build/cloud_worker/pqc_worker
+            --worker-bin ./build/cloud_worker/pqc_worker > evals.log 2>&1; then
+            rc=$?
+            cat evals.log
+            echo "::error::run_evals.py failed with rc=${rc}"
+            tail -n 9 evals.log | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
+          cat evals.log
 
           {
             echo "## PQC Scanner CI Summary"
