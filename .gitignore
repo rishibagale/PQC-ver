@@ -1,5 +1,6 @@
 # Build outputs
 build/
+build-*/
 out/
 cmake-build-*/
 CMakeUserPresets.json
@@ -10,7 +11,13 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# Capture files, spools, secrets, reports
+# Fuzz / local logs / capture artifacts / secrets
+fuzz_crashes/
+crash-*
+oom-*
+leak-*
+timeout-*
+*.log
 *.pcap
 *.pcapng
 *.db
